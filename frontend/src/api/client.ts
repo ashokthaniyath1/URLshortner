@@ -76,7 +76,11 @@ async function parseError(res: Response): Promise<ApiError> {
   } catch {
     // ignore non-JSON body
   }
-  return new ApiError(res.status, 'HTTP_ERROR', res.statusText || 'Request failed');
+  return new ApiError(
+    res.status,
+    `HTTP_${res.status}`,
+    res.statusText || `Request failed with status ${res.status}`,
+  );
 }
 
 export async function refreshSession(): Promise<AuthTokenResponse | null> {

@@ -138,7 +138,9 @@ func NewRouter(h *Handler, cfg RouterConfig) (*gin.Engine, error) {
 		engine.GET("/p/:slug", readLimiter, cfg.PagesCampaignsHandler.RenderPublicPage)
 	}
 
-	// Public redirect hot path (must remain distinct from /api/*, /health/*, /metrics, /p/*).
+	// Public redirect hot paths (/r/:code for shared-domain deployments like Vercel Services,
+	// and /:code for dedicated short domains).
+	engine.GET("/r/:code", readLimiter, h.Redirect)
 	engine.GET("/:code", readLimiter, h.Redirect)
 
 	return engine, nil
@@ -175,6 +177,7 @@ func NewRedirectRouter(h *Handler, cfg RedirectRouterConfig) (*gin.Engine, error
 	engine.GET("/metrics", h.Metrics)
 
 	readLimiter := middleware.NewIPRateLimiter(cfg.RateLimitReadRPM).Middleware()
+	engine.GET("/r/:code", readLimiter, h.Redirect)
 	engine.GET("/:code", readLimiter, h.Redirect)
 
 	return engine, nil

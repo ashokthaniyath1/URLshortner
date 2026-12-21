@@ -50,15 +50,58 @@ type Config struct {
 // Load reads configuration from environment variables with safe development defaults.
 func Load() (*Config, error) {
 	appEnv := strings.ToLower(getEnv("APP_ENV", "development"))
+
+	// Vercel Services injects PORT; fall back to HTTP_PORT, then 8080.
+	httpPort := strings.TrimSpace(os.Getenv("PORT"))
+	if httpPort == "" {
+		httpPort = getEnv("HTTP_PORT", "8080")
+	}
+
+	// Derive default BASE_SHORT_URL from Vercel's runtime host when deployed on Vercel.
+	defaultBaseShortURL := "http://localhost:" + httpPort
+	vercelHost := strings.TrimSpace(os.Getenv("VERCEL_PROJECT_PRODUCTION_URL"))
+	if vercelHost == "" {
+		vercelHost = strings.TrimSpace(os.Getenv("VERCEL_URL"))
+	}
+	if vercelHost != "" {
+		defaultBaseShortURL = "https://" + strings.TrimPrefix(strings.TrimPrefix(vercelHost, "https://"), "http://") + "/r"
+	}
+
+	shortDomains := splitCSV(getEnv("SHORT_DOMAINS", "localhost,relay.link,ltl.sh"))
+	if vercelHost != "" {
+		cleanHost := strings.TrimPrefix(strings.TrimPrefix(vercelHost, "https://"), "http://")
+		shortDomains = append(shortDomains, cleanHost)
+	}
+
+	corsOrigins := splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
+	if vercelHost != "" {
+		cleanHost := strings.TrimPrefix(strings.TrimPrefix(vercelHost, "https://"), "http://")
+		corsOrigins = append(corsOrigins, "https://"+cleanHost)
+	}
+
+	databaseURL := strings.TrimSpace(getEnv("DATABASE_URL", ""))
+	if databaseURL == "" {
+		// Also support standard Vercel Postgres / Neon env var name.
+		databaseURL = strings.TrimSpace(getEnv("POSTGRES_URL", ""))
+	}
+
+	// Default to postgres when a database URL is configured; gracefully fall back to
+	// in-memory storage on zero-config previews when no database is attached yet.
+	defaultDriver := "postgres"
+	if databaseURL == "" {
+		defaultDriver = "memory"
+	}
+	storageDriver := strings.ToLower(getEnv("STORAGE_DRIVER", defaultDriver))
+
 	cfg := &Config{
 		AppEnv:                 appEnv,
-		HTTPPort:               getEnv("HTTP_PORT", "8080"),
-		BaseShortURL:           strings.TrimRight(getEnv("BASE_SHORT_URL", "http://localhost:8080"), "/"),
-		ShortDomains:           splitCSV(getEnv("SHORT_DOMAINS", "localhost,ltl.sh")),
-		CustomDomainEdgeTarget: strings.ToLower(strings.TrimSpace(getEnv("CUSTOM_DOMAIN_EDGE_TARGET", "edge.little.link"))),
-		StorageDriver:          strings.ToLower(getEnv("STORAGE_DRIVER", "postgres")),
-		AutoMigrate:            getEnvBool("AUTO_MIGRATE", appEnv == "development"),
-		DatabaseURL:            getEnv("DATABASE_URL", ""),
+		HTTPPort:               httpPort,
+		BaseShortURL:           strings.TrimRight(getEnv("BASE_SHORT_URL", defaultBaseShortURL), "/"),
+		ShortDomains:           shortDomains,
+		CustomDomainEdgeTarget: strings.ToLower(strings.TrimSpace(getEnv("CUSTOM_DOMAIN_EDGE_TARGET", "edge.relay.link"))),
+		StorageDriver:          storageDriver,
+		AutoMigrate:            getEnvBool("AUTO_MIGRATE", appEnv == "development" || vercelHost != ""),
+		DatabaseURL:            databaseURL,
 		RedisAddr:              strings.TrimSpace(getEnv("REDIS_ADDR", "")),
 		RedisPassword:          getEnv("REDIS_PASSWORD", ""),
 		RedisDB:                getEnvInt("REDIS_DB", 0),
@@ -69,10 +112,10 @@ func Load() (*Config, error) {
 		JWTSecret:              getEnv("JWT_SECRET", ""),
 		JWTAccessTTL:           time.Duration(getEnvInt("JWT_ACCESS_TTL_MINUTES", 15)) * time.Minute,
 		RefreshTokenTTL:        time.Duration(getEnvInt("REFRESH_TOKEN_TTL_DAYS", 30)) * 24 * time.Hour,
-		CookieSecure:           getEnvBool("COOKIE_SECURE", appEnv == "staging" || appEnv == "production"),
+		CookieSecure:           getEnvBool("COOKIE_SECURE", appEnv == "staging" || appEnv == "production" || vercelHost != ""),
 		AnonLinkMaxTTL:         time.Duration(getEnvInt("ANON_LINK_MAX_TTL_DAYS", 7)) * 24 * time.Hour,
 		TurnstileSecretKey:     strings.TrimSpace(getEnv("TURNSTILE_SECRET_KEY", "")),
-		CORSAllowedOrigins:     splitCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173")),
+		CORSAllowedOrigins:     corsOrigins,
 		TrustedProxies:         splitCSV(getEnv("TRUSTED_PROXIES", "127.0.0.1,::1")),
 		AbuseBlockedHosts:      splitCSV(getEnv("ABUSE_BLOCKED_HOSTS", "phishing.test,malware.test,scam.example")),
 		AnalyticsBufferSize:    getEnvInt("ANALYTICS_BUFFER_SIZE", 4096),
