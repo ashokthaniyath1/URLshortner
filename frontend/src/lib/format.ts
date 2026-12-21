@@ -10,8 +10,9 @@ const DISPLAY_DOMAIN = (import.meta.env.VITE_DISPLAY_SHORT_DOMAIN ?? 'relay.link
 export function formatDisplayShortUrl(shortUrl: string, shortCode?: string): string {
   try {
     const parsed = new URL(shortUrl);
-    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
-      const code = shortCode || parsed.pathname.replace(/^\/+/, '');
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host.endsWith('.vercel.app')) {
+      const code = shortCode || parsed.pathname.replace(/^\/r\//, '').replace(/^\/+/, '');
       return `${DISPLAY_DOMAIN}/${code}`;
     }
     return `${parsed.host}${parsed.pathname}`;
