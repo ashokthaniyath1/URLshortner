@@ -19,7 +19,7 @@ import (
 
 const (
 	maxSlugGenerationAttempts = 5
-	defaultAnonMaxTTL         = 7 * 24 * time.Hour
+	defaultAnonMaxTTL         = 90 * 24 * time.Hour
 )
 
 // ResolveResult represents the outcome of resolving a short code on GET /:code.

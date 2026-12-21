@@ -45,7 +45,7 @@ export function AuthPanel({ onSuccess }: AuthPanelProps) {
         <p className="text-xs text-[#858585]">
           {mode === 'login'
             ? 'Access permanent links, branded domains, click analytics, and scoped API keys.'
-            : 'Permanent links, custom domains, analytics, and API keys — no 7-day expiry.'}
+            : 'Permanent links, custom domains, analytics, and API keys — no 90-day expiry.'}
         </p>
       </div>
 

@@ -113,7 +113,7 @@ func Load() (*Config, error) {
 		JWTAccessTTL:           time.Duration(getEnvInt("JWT_ACCESS_TTL_MINUTES", 15)) * time.Minute,
 		RefreshTokenTTL:        time.Duration(getEnvInt("REFRESH_TOKEN_TTL_DAYS", 30)) * 24 * time.Hour,
 		CookieSecure:           getEnvBool("COOKIE_SECURE", appEnv == "staging" || appEnv == "production" || vercelHost != ""),
-		AnonLinkMaxTTL:         time.Duration(getEnvInt("ANON_LINK_MAX_TTL_DAYS", 7)) * 24 * time.Hour,
+		AnonLinkMaxTTL:         time.Duration(getEnvInt("ANON_LINK_MAX_TTL_DAYS", 90)) * 24 * time.Hour,
 		TurnstileSecretKey:     strings.TrimSpace(getEnv("TURNSTILE_SECRET_KEY", "")),
 		CORSAllowedOrigins:     corsOrigins,
 		TrustedProxies:         splitCSV(getEnv("TRUSTED_PROXIES", "127.0.0.1,::1")),

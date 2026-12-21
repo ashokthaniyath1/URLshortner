@@ -37,7 +37,7 @@ export function CreateLinkForm({ isAuthenticated, onCreated, onViewDetails }: Cr
   const [customSlug, setCustomSlug] = useState('');
   const [title, setTitle] = useState('');
   const [expiresIn, setExpiresIn] = useState<CreateLinkInput['expires_in']>(
-    isAuthenticated ? 'never' : '7d',
+    isAuthenticated ? 'never' : '90d',
   );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [utm, setUtm] = useState<UTMParams>(EMPTY_UTM);
@@ -81,7 +81,7 @@ export function CreateLinkForm({ isAuthenticated, onCreated, onViewDetails }: Cr
     try {
       const payload: CreateLinkInput = {
         destination_url: normalizedDest,
-        expires_in: isAuthenticated ? expiresIn : '7d',
+        expires_in: isAuthenticated ? expiresIn : '90d',
       };
       if (trimmedSlug) payload.custom_slug = trimmedSlug;
       if (title.trim()) payload.title = title.trim();
@@ -128,7 +128,7 @@ export function CreateLinkForm({ isAuthenticated, onCreated, onViewDetails }: Cr
             ? expiresIn === 'never'
               ? 'Permanent link'
               : `Expires in ${expiresIn}`
-            : '7-day expiry · anonymous'}
+            : '90-day expiry · anonymous'}
         </span>
       </div>
 

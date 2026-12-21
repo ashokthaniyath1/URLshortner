@@ -267,7 +267,7 @@ function DashboardShell() {
               {!user && (
                 <GuestSignInGate
                   title="Sign in to manage permanent links & bulk CSV uploads"
-                  description="Anonymous links expire after 7 days. Sign in to edit destinations, organize with tags, archive links, and bulk-import up to 500 URLs."
+                  description="Anonymous links expire after 90 days. Sign in to edit destinations, organize with tags, archive links, and bulk-import up to 500 URLs."
                   onSignIn={() => setShowAuthModal(true)}
                 />
               )}
