@@ -67,6 +67,48 @@ func (r *Repository) GetSessionByTokenHash(_ context.Context, tokenHash string) 
 	return &cp, nil
 }
 
+func (r *Repository) RotateSession(_ context.Context, currentTokenHash string, nextSession *domain.Session, now time.Time) (*domain.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	s, ok := r.sessionsByHash[currentTokenHash]
+	if !ok {
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token is invalid or expired.")
+	}
+
+	if s.RevokedAt != nil {
+		t := now
+		for _, sess := range r.sessionsByID {
+			if sess.UserID == s.UserID && sess.RevokedAt == nil {
+				sess.RevokedAt = &t
+			}
+		}
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token reuse detected. All sessions have been revoked; please sign in again.")
+	}
+
+	if !now.Before(s.ExpiresAt) {
+		t := now
+		s.RevokedAt = &t
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token has expired.")
+	}
+
+	u, ok := r.usersByID[s.UserID]
+	if !ok {
+		return nil, apperror.Unauthorized(apperror.CodeUnauthorized, "User account not found.")
+	}
+
+	t := now
+	s.RevokedAt = &t
+
+	nextSession.UserID = s.UserID
+	cp := *nextSession
+	r.sessionsByID[cp.ID] = &cp
+	r.sessionsByHash[cp.RefreshTokenHash] = &cp
+
+	userCopy := *u
+	return &userCopy, nil
+}
+
 func (r *Repository) RevokeSession(_ context.Context, sessionID string, revokedAt time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -166,7 +166,9 @@ export function PagesBuilder({ workspaceId }: PagesBuilderProps) {
               Publish fast mobile landing pages hosted at <span className="font-mono text-[#111111]">/p/your-slug</span>.
             </p>
           </div>
-          <span className="font-mono text-xs text-[#858585]">{pages.length} / 2 free pages</span>
+          <span className="font-mono text-xs text-[#858585]">
+            {pages.length} {pages.length === 1 ? 'page' : 'pages'}
+          </span>
         </div>
 
         <form onSubmit={handleCreate} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">

@@ -22,8 +22,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAccessToken(null);
     });
     let active = true;
-    refreshSession()
-      .then((res) => {
+    api
+      .me()
+      .then((currentUser) => {
+        if (active) {
+          setUser(currentUser);
+        }
+      })
+      .catch(async () => {
+        const res = await refreshSession();
         if (active && res?.user) {
           setUser(res.user);
         }

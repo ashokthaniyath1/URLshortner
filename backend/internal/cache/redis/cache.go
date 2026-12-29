@@ -75,13 +75,14 @@ func (c *Cache) Get(ctx context.Context, shortCode string) (*cache.CachedLink, c
 	raw, posErr := posCmd.Result()
 	if posErr == nil && raw != "" {
 		var entry cache.CachedLink
-		if unmarshalErr := json.Unmarshal([]byte(raw), &entry); unmarshalErr == nil {
+		unmarshalErr := json.Unmarshal([]byte(raw), &entry)
+		if unmarshalErr == nil {
 			if c.metrics != nil {
 				c.metrics.IncCacheHit()
 			}
 			return &entry, cache.StatusHit
 		}
-		c.recordError("unmarshal", shortCode, posErr)
+		c.recordError("unmarshal", shortCode, unmarshalErr)
 		return nil, cache.StatusMiss
 	}
 
@@ -109,9 +110,10 @@ func (c *Cache) Set(ctx context.Context, shortCode string, entry *cache.CachedLi
 	if entry.ExpiresAt != nil {
 		remaining := time.Until(*entry.ExpiresAt)
 		if remaining <= 0 {
-			return
-		}
-		if remaining < ttl {
+			// Cache expired links briefly so repeated requests return 410 from Redis
+			// without penetrating to PostgreSQL; mutations still evict immediately.
+			ttl = c.negativeTTL
+		} else if remaining < ttl {
 			ttl = remaining
 		}
 	}

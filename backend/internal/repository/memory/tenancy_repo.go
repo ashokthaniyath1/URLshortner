@@ -13,16 +13,16 @@ import (
 )
 
 type tenancyStore struct {
-	orgs         map[string]*domain.Organization
-	workspaces   map[string]*domain.Workspace
-	orgMembers   map[string]map[string]string // orgID -> userID -> role
-	wsMembers    map[string]map[string]string // wsID -> userID -> role
-	entitlements map[string]domain.PlanEntitlements
-	usage        map[string]domain.UsageCounter // orgID|periodYM -> UsageCounter
-	domainsByID  map[string]*domain.CustomDomain
+	orgs          map[string]*domain.Organization
+	workspaces    map[string]*domain.Workspace
+	orgMembers    map[string]map[string]string // orgID -> userID -> role
+	wsMembers     map[string]map[string]string // wsID -> userID -> role
+	entitlements  map[string]domain.PlanEntitlements
+	usage         map[string]domain.UsageCounter // orgID|periodYM -> UsageCounter
+	domainsByID   map[string]*domain.CustomDomain
 	domainsByHost map[string]string // hostname -> domainID
-	tagsByID     map[string]*domain.Tag
-	linkTags     map[string][]string // linkID -> []tagName
+	tagsByID      map[string]*domain.Tag
+	linkTags      map[string][]string // linkID -> []tagName
 }
 
 func newTenancyStore() *tenancyStore {
@@ -91,7 +91,7 @@ func (r *Repository) ListWorkspacesByUser(_ context.Context, userID, periodYM st
 		}
 		ent, ok := t.entitlements[org.ID]
 		if !ok {
-			ent = domain.DefaultFreeEntitlements()
+			ent = domain.PlanEntitlements{Status: domain.SubscriptionStatusMissing}
 		}
 		u := t.usage[org.ID+"|"+periodYM]
 		u.OrgID = org.ID
@@ -131,7 +131,7 @@ func (r *Repository) GetWorkspaceForUser(_ context.Context, userID, workspaceID 
 	}
 	ent, ok := t.entitlements[org.ID]
 	if !ok {
-		ent = domain.DefaultFreeEntitlements()
+		ent = domain.PlanEntitlements{Status: domain.SubscriptionStatusMissing}
 	}
 	periodYM := time.Now().UTC().Format("2006-01")
 	u := t.usage[org.ID+"|"+periodYM]
@@ -160,20 +160,67 @@ func (r *Repository) CreateWorkspace(_ context.Context, ws *domain.Workspace, us
 	return nil
 }
 
+// SetOrgEntitlements overrides an organization's subscription entitlements in memory (for tests).
+func (r *Repository) SetOrgEntitlements(orgID string, ent domain.PlanEntitlements) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensureTenancy().entitlements[orgID] = ent
+}
+
+// DeleteOrgEntitlements removes an organization's subscription record in memory (for tests).
+func (r *Repository) DeleteOrgEntitlements(orgID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tenancy != nil {
+		delete(r.tenancy.entitlements, orgID)
+	}
+}
+
 func (r *Repository) GetEntitlementsAndUsage(_ context.Context, orgID, periodYM string) (domain.PlanEntitlements, domain.UsageCounter, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.tenancy == nil {
-		return domain.DefaultFreeEntitlements(), domain.UsageCounter{OrgID: orgID, PeriodYM: periodYM}, nil
+		return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.PaymentRequired(
+			apperror.CodeSubscriptionNotFound,
+			"Organization subscription record was not found.",
+		)
 	}
 	ent, ok := r.tenancy.entitlements[orgID]
 	if !ok {
-		ent = domain.DefaultFreeEntitlements()
+		return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.PaymentRequired(
+			apperror.CodeSubscriptionNotFound,
+			"Organization subscription record was not found.",
+		)
 	}
 	u := r.tenancy.usage[orgID+"|"+periodYM]
 	u.OrgID = orgID
 	u.PeriodYM = periodYM
 	return ent, u, nil
+}
+
+func (r *Repository) ConsumeQuota(_ context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.ensureTenancy()
+
+	ent, ok := t.entitlements[orgID]
+	if !ok {
+		return apperror.PaymentRequired(apperror.CodeSubscriptionNotFound, "Organization subscription record was not found.")
+	}
+	key := orgID + "|" + periodYM
+	u := t.usage[key]
+	u.OrgID = orgID
+	u.PeriodYM = periodYM
+
+	if err := ent.CheckQuota(u, linksDelta, customSlugDelta, qrDelta); err != nil {
+		return err
+	}
+
+	u.LinksCreated += linksDelta
+	u.CustomBackhalvesUsed += customSlugDelta
+	u.QRCodesCreated += qrDelta
+	t.usage[key] = u
+	return nil
 }
 
 func (r *Repository) IncrementUsage(_ context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error {
@@ -184,9 +231,9 @@ func (r *Repository) IncrementUsage(_ context.Context, orgID, periodYM string, l
 	u := t.usage[key]
 	u.OrgID = orgID
 	u.PeriodYM = periodYM
-	u.LinksCreated += linksDelta
-	u.CustomBackhalvesUsed += customSlugDelta
-	u.QRCodesCreated += qrDelta
+	u.LinksCreated = max(0, u.LinksCreated+linksDelta)
+	u.CustomBackhalvesUsed = max(0, u.CustomBackhalvesUsed+customSlugDelta)
+	u.QRCodesCreated = max(0, u.QRCodesCreated+qrDelta)
 	t.usage[key] = u
 	return nil
 }
@@ -321,6 +368,14 @@ func (r *Repository) DeleteTag(_ context.Context, workspaceID, tagID string) err
 func (r *Repository) SetLinkTags(_ context.Context, workspaceID, linkID string, tagNames []string) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	clean := r.attachLinkTagsLocked(workspaceID, linkID, tagNames)
+	if l, ok := r.byID[linkID]; ok {
+		l.Tags = append([]string(nil), clean...)
+	}
+	return clean, nil
+}
+
+func (r *Repository) attachLinkTagsLocked(workspaceID, linkID string, tagNames []string) []string {
 	t := r.ensureTenancy()
 	clean := make([]string, 0, len(tagNames))
 	seen := make(map[string]struct{}, len(tagNames))
@@ -358,10 +413,7 @@ func (r *Repository) SetLinkTags(_ context.Context, workspaceID, linkID string, 
 		}
 	}
 	t.linkTags[linkID] = clean
-	if l, ok := r.byID[linkID]; ok {
-		l.Tags = append([]string(nil), clean...)
-	}
-	return clean, nil
+	return clean
 }
 
 func (r *Repository) GetLinkTags(_ context.Context, linkID string) ([]string, error) {

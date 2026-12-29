@@ -105,6 +105,23 @@ func (r *Repository) IncrementPageViews(_ context.Context, pageID string) error 
 	return nil
 }
 
+func (r *Repository) FlushPageViewsBatch(_ context.Context, deltas map[string]int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pc == nil {
+		return nil
+	}
+	for pageID, delta := range deltas {
+		if delta <= 0 {
+			continue
+		}
+		if p, ok := r.pc.pagesByID[pageID]; ok {
+			p.ViewCount += delta
+		}
+	}
+	return nil
+}
+
 func (r *Repository) ListPagesByWorkspace(_ context.Context, workspaceID string) ([]domain.LandingPage, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

@@ -171,8 +171,8 @@ export function AnalyticsPanel({
     if (!data) return;
     const rows = [
       'date,engagements,unique_visitors,prev_period_engagements',
-      ...data.daily.map(
-        (d, i) => `${d.date},${d.clicks},${d.unique_visitors},${data.prev_daily[i]?.clicks ?? 0}`,
+      ...(data.daily ?? []).map(
+        (d, i) => `${d.date},${d.clicks},${d.unique_visitors},${data.prev_daily?.[i]?.clicks ?? 0}`,
       ),
     ];
     const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
@@ -195,12 +195,19 @@ export function AnalyticsPanel({
     );
   }
 
+  const daily = data?.daily ?? [];
+  const prevDaily = data?.prev_daily ?? [];
+  const topReferrers = data?.top_referrers ?? [];
+  const topCountries = data?.top_countries ?? [];
+  const devices = data?.devices ?? [];
+  const recentEvents = data?.recent_events ?? [];
+
   const maxSeries = Math.max(
     1,
-    ...(data?.daily.map((d) => d.clicks) ?? [1]),
-    ...(data?.prev_daily.map((d) => d.clicks) ?? [0]),
+    ...daily.map((d) => d.clicks),
+    ...prevDaily.map((d) => d.clicks),
   );
-  const totalCountries = Math.max(1, data?.top_countries.reduce((s, c) => s + c.count, 0) ?? 1);
+  const totalCountries = Math.max(1, topCountries.reduce((s, c) => s + c.count, 0));
 
   return (
     <div className="space-y-6">
@@ -400,16 +407,16 @@ export function AnalyticsPanel({
             <div className="w-full overflow-x-auto">
               <svg viewBox="0 0 640 190" className="w-full min-w-[440px] h-auto" role="img" aria-label="Engagements over time chart">
                 <line x1="36" y1="150" x2="624" y2="150" stroke="#E5E5E5" strokeWidth="1" />
-                {data.daily.length > 1 && (
+                {daily.length > 1 && (
                   <>
                     <polyline
                       fill="none"
                       stroke="#A3A3A3"
                       strokeWidth="1.5"
                       strokeDasharray="4 4"
-                      points={data.prev_daily
+                      points={prevDaily
                         .map((d, i) => {
-                          const x = 40 + (i * 580) / Math.max(1, data.daily.length - 1);
+                          const x = 40 + (i * 580) / Math.max(1, daily.length - 1);
                           const y = 150 - (d.clicks / maxSeries) * 125;
                           return `${x},${y}`;
                         })
@@ -419,9 +426,9 @@ export function AnalyticsPanel({
                       fill="none"
                       stroke="#111111"
                       strokeWidth="2.2"
-                      points={data.daily
+                      points={daily
                         .map((d, i) => {
-                          const x = 40 + (i * 580) / Math.max(1, data.daily.length - 1);
+                          const x = 40 + (i * 580) / Math.max(1, daily.length - 1);
                           const y = 150 - (d.clicks / maxSeries) * 125;
                           return `${x},${y}`;
                         })
@@ -429,14 +436,14 @@ export function AnalyticsPanel({
                     />
                   </>
                 )}
-                {data.daily.map((d, idx) => {
-                  const x = 40 + (idx * 580) / Math.max(1, data.daily.length - 1);
+                {daily.map((d, idx) => {
+                  const x = 40 + (idx * 580) / Math.max(1, daily.length - 1);
                   const y = 150 - (d.clicks / maxSeries) * 125;
                   return (
                     <g key={d.date}>
                       <circle cx={x} cy={y} r="3" fill="#111111" />
-                      {(idx % Math.max(1, Math.ceil(data.daily.length / 7)) === 0 ||
-                        idx === data.daily.length - 1) && (
+                      {(idx % Math.max(1, Math.ceil(daily.length / 7)) === 0 ||
+                        idx === daily.length - 1) && (
                         <text x={x} y={172} textAnchor="middle" fontSize="11" fill="#858585">
                           {d.date.slice(5)}
                         </text>
@@ -450,8 +457,8 @@ export function AnalyticsPanel({
 
           {/* Widget 4 & 5: Device Donut + Referrers Bar */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <DeviceDonutCard items={data.devices} />
-            <BreakdownCard title="Engagements by referrer" items={data.top_referrers} />
+            <DeviceDonutCard items={devices} />
+            <BreakdownCard title="Engagements by referrer" items={topReferrers} />
           </div>
 
           {/* Widget 6 & 7: Countries Table + Real-Time Live Click Stream */}
@@ -460,7 +467,7 @@ export function AnalyticsPanel({
               <h3 className="text-xs font-semibold uppercase tracking-[0.08em] text-[#858585]">
                 Engagements by location
               </h3>
-              {data.top_countries.length === 0 ? (
+              {topCountries.length === 0 ? (
                 <p className="text-xs text-[#858585]">No location data recorded yet.</p>
               ) : (
                 <table className="w-full text-left text-xs">
@@ -472,7 +479,7 @@ export function AnalyticsPanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5E5E5]">
-                    {data.top_countries.map((c) => (
+                    {topCountries.map((c) => (
                       <tr key={c.name}>
                         <td className="py-2 font-mono font-medium text-[#111111]">{c.name}</td>
                         <td className="py-2 font-mono text-right text-[#111111]">{c.count.toLocaleString()}</td>
@@ -493,7 +500,7 @@ export function AnalyticsPanel({
                 </h3>
                 <span className="font-mono text-[11px] text-[#858585]">Zero raw IPs stored</span>
               </div>
-              {data.recent_events.length === 0 ? (
+              {recentEvents.length === 0 ? (
                 <p className="text-xs text-[#858585]">
                   Waiting for clicks… Open any shortened link in a new tab and watch it appear here within 3 seconds.
                 </p>
@@ -510,7 +517,7 @@ export function AnalyticsPanel({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E5E5E5] font-mono">
-                      {data.recent_events.map((ev, i) => (
+                      {recentEvents.map((ev, i) => (
                         <tr key={`${ev.clicked_at}-${ev.link_id}-${i}`}>
                           <td className="py-2 pr-3 text-[#858585]">
                             {new Date(ev.clicked_at).toLocaleTimeString()}

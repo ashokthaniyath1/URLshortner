@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
-	"net/url"
+	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +14,7 @@ import (
 	"github.com/ashok/make-the-link-little/backend/internal/apperror"
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
 	"github.com/ashok/make-the-link-little/backend/internal/repository"
+	"github.com/ashok/make-the-link-little/backend/internal/validator"
 )
 
 var pageSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-_]{1,62}$`)
@@ -21,7 +24,16 @@ type PagesCampaignsService struct {
 	repo        repository.PagesCampaignsRepository
 	tenancyRepo repository.TenancyRepository
 	linkSvc     *LinkService
+	logger      *slog.Logger
 	now         func() time.Time
+
+	viewsMu         sync.Mutex
+	pendingViews    map[string]int64
+	flusherStarted  atomic.Bool
+	flusherStart    sync.Once
+	flusherStopOnce sync.Once
+	flusherStop     chan struct{}
+	flusherDone     chan struct{}
 }
 
 // NewPagesCampaignsService constructs a PagesCampaignsService.
@@ -31,10 +43,83 @@ func NewPagesCampaignsService(
 	linkSvc *LinkService,
 ) *PagesCampaignsService {
 	return &PagesCampaignsService{
-		repo:        repo,
-		tenancyRepo: tenancyRepo,
-		linkSvc:     linkSvc,
-		now:         time.Now,
+		repo:         repo,
+		tenancyRepo:  tenancyRepo,
+		linkSvc:      linkSvc,
+		logger:       slog.Default(),
+		now:          time.Now,
+		pendingViews: make(map[string]int64),
+		flusherStop:  make(chan struct{}),
+		flusherDone:  make(chan struct{}),
+	}
+}
+
+// StartViewFlusher launches a background goroutine that coalesces landing-page view counts
+// and flushes them in bulk batches, avoiding synchronous DB UPDATE contention on GET /p/:slug.
+func (s *PagesCampaignsService) StartViewFlusher(interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	s.flusherStart.Do(func() {
+		s.flusherStarted.Store(true)
+		go func() {
+			defer close(s.flusherDone)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					s.flushPendingViews()
+				case <-s.flusherStop:
+					s.flushPendingViews()
+					return
+				}
+			}
+		}()
+	})
+}
+
+// Shutdown stops the page-view flusher and drains any buffered view increments before returning.
+func (s *PagesCampaignsService) Shutdown(ctx context.Context) error {
+	if !s.flusherStarted.Load() {
+		s.flushPendingViews()
+		return nil
+	}
+	s.flusherStopOnce.Do(func() {
+		close(s.flusherStop)
+	})
+	select {
+	case <-s.flusherDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *PagesCampaignsService) flushPendingViews() {
+	s.viewsMu.Lock()
+	if len(s.pendingViews) == 0 {
+		s.viewsMu.Unlock()
+		return
+	}
+	snapshot := s.pendingViews
+	s.pendingViews = make(map[string]int64, len(snapshot))
+	s.viewsMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.repo.FlushPageViewsBatch(ctx, snapshot); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to flush batched landing page views", "pages", len(snapshot), "error", err)
+		}
+		// Re-queue failed deltas up to a bounded cap so transient DB blips do not lose views.
+		s.viewsMu.Lock()
+		if len(s.pendingViews) < 10000 {
+			for id, delta := range snapshot {
+				s.pendingViews[id] += delta
+			}
+		}
+		s.viewsMu.Unlock()
 	}
 }
 
@@ -49,10 +134,18 @@ func normalizeTheme(theme string) string {
 	}
 }
 
-func sanitizeBlocks(pageID string, raw []domain.PageBlock) []domain.PageBlock {
+func (s *PagesCampaignsService) urlValidator() *validator.Validator {
+	if s.linkSvc != nil && s.linkSvc.Validator() != nil {
+		return s.linkSvc.Validator()
+	}
+	return validator.New(nil, nil)
+}
+
+func (s *PagesCampaignsService) sanitizeBlocks(pageID string, raw []domain.PageBlock) ([]domain.PageBlock, error) {
 	if len(raw) > 50 {
 		raw = raw[:50]
 	}
+	val := s.urlValidator()
 	out := make([]domain.PageBlock, 0, len(raw))
 	for i, b := range raw {
 		bt := strings.ToLower(strings.TrimSpace(b.BlockType))
@@ -63,9 +156,12 @@ func sanitizeBlocks(pageID string, raw []domain.PageBlock) []domain.PageBlock {
 		}
 		blockURL := strings.TrimSpace(b.URL)
 		if bt == domain.BlockTypeLink && blockURL != "" {
-			if parsed, err := url.Parse(blockURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-				blockURL = ""
+			validatedURL, err := val.ValidateDestinationURL(blockURL, domain.UTMParams{})
+			if err != nil {
+				appErr := apperror.As(err)
+				return nil, apperror.BadRequest(appErr.Code, appErr.Message, "blocks")
 			}
+			blockURL = validatedURL
 		}
 		id := strings.TrimSpace(b.ID)
 		if id == "" {
@@ -82,7 +178,7 @@ func sanitizeBlocks(pageID string, raw []domain.PageBlock) []domain.PageBlock {
 			IsVisible: b.IsVisible,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // CreatePage enforces the Free-tier 2-page quota, validates slug/blocks, and persists the landing page.
@@ -114,6 +210,10 @@ func (s *PagesCampaignsService) CreatePage(ctx context.Context, userID, workspac
 
 	now := s.now().UTC()
 	pageID := uuid.NewString()
+	blocks, err := s.sanitizeBlocks(pageID, input.Blocks)
+	if err != nil {
+		return nil, err
+	}
 	page := &domain.LandingPage{
 		ID:          pageID,
 		WorkspaceID: workspaceID,
@@ -122,7 +222,7 @@ func (s *PagesCampaignsService) CreatePage(ctx context.Context, userID, workspac
 		Bio:         strings.TrimSpace(input.Bio),
 		Theme:       normalizeTheme(input.Theme),
 		IsPublished: input.IsPublished,
-		Blocks:      sanitizeBlocks(pageID, input.Blocks),
+		Blocks:      blocks,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -171,7 +271,11 @@ func (s *PagesCampaignsService) UpdatePage(ctx context.Context, userID, workspac
 		page.IsPublished = *input.IsPublished
 	}
 	if input.Blocks != nil {
-		page.Blocks = sanitizeBlocks(page.ID, *input.Blocks)
+		blocks, err := s.sanitizeBlocks(page.ID, *input.Blocks)
+		if err != nil {
+			return nil, err
+		}
+		page.Blocks = blocks
 	}
 	page.UpdatedAt = s.now().UTC()
 	if err := s.repo.UpdatePage(ctx, page); err != nil {
@@ -192,13 +296,24 @@ func (s *PagesCampaignsService) DeletePage(ctx context.Context, userID, workspac
 	return s.repo.DeletePage(ctx, workspaceID, pageID)
 }
 
-// ViewPublicPage fetches a published page by slug and increments its view counter.
+// ViewPublicPage fetches a published page by slug and records a coalesced view increment
+// without blocking GET /p/:slug on a synchronous database UPDATE when the view flusher is active.
 func (s *PagesCampaignsService) ViewPublicPage(ctx context.Context, slug string) (*domain.LandingPage, error) {
 	page, err := s.repo.GetPublishedPageBySlug(ctx, slug)
 	if err != nil {
 		return nil, err
 	}
-	_ = s.repo.IncrementPageViews(ctx, page.ID)
+	if s.flusherStarted.Load() {
+		s.viewsMu.Lock()
+		s.pendingViews[page.ID]++
+		pending := s.pendingViews[page.ID]
+		s.viewsMu.Unlock()
+		page.ViewCount += pending
+		return page, nil
+	}
+	if err := s.repo.IncrementPageViews(ctx, page.ID); err != nil && s.logger != nil {
+		s.logger.Warn("failed to increment landing page view count", "page_id", page.ID, "error", err)
+	}
 	page.ViewCount++
 	return page, nil
 }

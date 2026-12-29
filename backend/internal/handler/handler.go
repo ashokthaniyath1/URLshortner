@@ -87,6 +87,7 @@ func (h *Handler) ListLinks(c *gin.Context) {
 		Status:  strings.ToLower(strings.TrimSpace(c.Query("status"))),
 		Limit:   parseIntQuery(c, "limit", 25),
 		Offset:  parseIntQuery(c, "offset", 0),
+		Cursor:  strings.TrimSpace(c.Query("cursor")),
 	}
 	if wsID := strings.TrimSpace(c.Query("workspace_id")); wsID != "" {
 		filter.WorkspaceID = &wsID
@@ -222,8 +223,12 @@ func (h *Handler) ExportAnalyticsCSV(c *gin.Context) {
 
 // Redirect handles GET /:code — ultra-fast non-blocking Host+slug hot path.
 func (h *Handler) Redirect(c *gin.Context) {
+	start := time.Now()
 	code := c.Param("code")
 	res, err := h.svc.ResolveHostSlug(c.Request.Context(), c.Request.Host, code)
+	if h.metrics != nil {
+		h.metrics.ObserveRedirectDuration(time.Since(start))
+	}
 	if err != nil {
 		middleware.WriteError(c, err)
 		return

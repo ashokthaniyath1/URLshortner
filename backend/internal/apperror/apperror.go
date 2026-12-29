@@ -32,6 +32,8 @@ const (
 	CodeInvalidScope         = "INVALID_SCOPE"
 	CodeBotCheckFailed       = "BOT_CHECK_FAILED"
 	CodeQuotaExceeded        = "QUOTA_EXCEEDED"
+	CodeSubscriptionNotFound = "SUBSCRIPTION_NOT_FOUND"
+	CodeSubscriptionInactive = "SUBSCRIPTION_INACTIVE"
 	CodeWorkspaceNotFound    = "WORKSPACE_NOT_FOUND"
 	CodeDomainNotFound       = "DOMAIN_NOT_FOUND"
 	CodeDomainAlreadyExists  = "DOMAIN_ALREADY_EXISTS"
@@ -47,6 +49,7 @@ const (
 	CodeInvalidPageSlug      = "INVALID_PAGE_SLUG"
 	CodeCampaignNotFound     = "CAMPAIGN_NOT_FOUND"
 	CodeInvalidCampaign      = "INVALID_CAMPAIGN"
+	CodePayloadTooLarge      = "PAYLOAD_TOO_LARGE"
 	CodeInternalError        = "INTERNAL_ERROR"
 )
 
@@ -123,6 +126,11 @@ func Forbidden(code, message string) *AppError {
 // TooManyRequests builds a 429 AppError.
 func TooManyRequests(message string) *AppError {
 	return New(http.StatusTooManyRequests, CodeRateLimitExceeded, message, "")
+}
+
+// PayloadTooLarge builds a 413 AppError when an HTTP request body exceeds configured bounds.
+func PayloadTooLarge(message string) *AppError {
+	return New(http.StatusRequestEntityTooLarge, CodePayloadTooLarge, message, "")
 }
 
 // PaymentRequired builds a 402 AppError for monthly plan quota limits.

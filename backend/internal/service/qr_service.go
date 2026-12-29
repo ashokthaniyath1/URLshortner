@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -16,7 +17,10 @@ import (
 	"github.com/ashok/make-the-link-little/backend/internal/repository"
 )
 
-const maxBulkCSVRows = 500
+const (
+	maxBulkCSVRows  = 500
+	maxBulkCSVBytes = 2 << 20
+)
 
 var hexColorPattern = regexp.MustCompile(`^#[0-9A-Fa-f]{6}$`)
 
@@ -79,29 +83,41 @@ func (s *QRService) CreateQRCode(ctx context.Context, userID, workspaceID string
 
 	now := s.now().UTC()
 	periodYM := now.Format("2006-01")
-	ent, usage, err := s.tenancyRepo.GetEntitlementsAndUsage(ctx, wsSummary.Organization.ID, periodYM)
-	if err != nil {
-		return nil, err
-	}
-	if ent.MonthlyQRCodesLimit > 0 && usage.QRCodesCreated >= ent.MonthlyQRCodesLimit {
-		return nil, apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Monthly QR code limit reached for your plan.")
-	}
 
 	fg, bg, err := validateQRColors(input.FgColor, input.BgColor)
 	if err != nil {
 		return nil, err
 	}
 
-	var link *domain.Link
+	var existingLink *domain.Link
 	if strings.TrimSpace(input.LinkID) != "" {
-		link, err = s.linkSvc.GetLink(ctx, userID, strings.TrimSpace(input.LinkID))
+		existingLink, err = s.linkSvc.GetLink(ctx, userID, strings.TrimSpace(input.LinkID))
 		if err != nil {
 			return nil, err
 		}
-		if link.WorkspaceID != nil && *link.WorkspaceID != workspaceID {
+		if existingLink.WorkspaceID != nil && *existingLink.WorkspaceID != workspaceID {
 			return nil, apperror.NotFound(apperror.CodeLinkNotFound, "Short link not found in this workspace.")
 		}
-	} else {
+	}
+
+	if err := s.tenancyRepo.ConsumeQuota(ctx, wsSummary.Organization.ID, periodYM, 0, 0, 1); err != nil {
+		return nil, err
+	}
+	quotaReserved := true
+	defer func() {
+		if !quotaReserved {
+			return
+		}
+		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if rErr := s.tenancyRepo.IncrementUsage(rCtx, wsSummary.Organization.ID, periodYM, 0, 0, -1); rErr != nil {
+			slog.Default().Error("failed to release reserved QR quota after create failure",
+				"org_id", wsSummary.Organization.ID, "period_ym", periodYM, "error", rErr)
+		}
+	}()
+
+	link := existingLink
+	if link == nil {
 		uid := userID
 		link, err = s.linkSvc.CreateLink(ctx, domain.CreateLinkInput{
 			DestinationURL: input.DestinationURL,
@@ -138,7 +154,7 @@ func (s *QRService) CreateQRCode(ctx context.Context, userID, workspaceID string
 	if err := s.qrRepo.CreateQRCode(ctx, qr); err != nil {
 		return nil, err
 	}
-	_ = s.tenancyRepo.IncrementUsage(ctx, wsSummary.Organization.ID, periodYM, 0, 0, 1)
+	quotaReserved = false
 	return qr, nil
 }
 
@@ -233,7 +249,7 @@ func (s *QRService) ProcessBulkCSV(ctx context.Context, userID, workspaceID, fil
 		return nil, apperror.Forbidden(apperror.CodeForbidden, "Viewers cannot upload links in this workspace.")
 	}
 
-	csvReader := csv.NewReader(reader)
+	csvReader := csv.NewReader(io.LimitReader(reader, maxBulkCSVBytes))
 	csvReader.TrimLeadingSpace = true
 	csvReader.FieldsPerRecord = -1
 
@@ -275,6 +291,15 @@ func (s *QRService) ProcessBulkCSV(ctx context.Context, userID, workspaceID, fil
 	rowNum := 1
 	uid := userID
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			job.FailedRows++
+			job.Errors = append(job.Errors, domain.BulkRowError{
+				Row:     rowNum + 1,
+				Code:    apperror.CodeInternalError,
+				Message: "Bulk upload interrupted before remaining rows could be processed.",
+			})
+			break
+		}
 		rec, rErr := csvReader.Read()
 		if errors.Is(rErr, io.EOF) {
 			break
@@ -348,7 +373,10 @@ func (s *QRService) ProcessBulkCSV(ctx context.Context, userID, workspaceID, fil
 	} else if job.FailedRows > 0 {
 		job.Status = "partial"
 	}
-	if err := s.qrRepo.CreateBulkJob(ctx, job); err != nil {
+	// Always persist the job audit record even if the client disconnected mid-upload.
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer saveCancel()
+	if err := s.qrRepo.CreateBulkJob(saveCtx, job); err != nil {
 		return nil, err
 	}
 	return job, nil

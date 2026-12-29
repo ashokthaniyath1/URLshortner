@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,14 +17,28 @@ import (
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
 )
 
+// pgPool abstracts *pgxpool.Pool methods used by Repository so SQL transaction logic
+// can be tested deterministically in unit tests without altering the public constructor.
+type pgPool interface {
+	Ping(ctx context.Context) error
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Repository implements LinkRepository and AnalyticsRepository backed by PostgreSQL (pgxpool).
 type Repository struct {
-	pool         *pgxpool.Pool
+	pool         pgPool
 	baseShortURL string
 }
 
 // New constructs a PostgreSQL Repository.
 func New(pool *pgxpool.Pool, baseShortURL string) *Repository {
+	return newWithPool(pool, baseShortURL)
+}
+
+func newWithPool(pool pgPool, baseShortURL string) *Repository {
 	return &Repository{
 		pool:         pool,
 		baseShortURL: strings.TrimRight(baseShortURL, "/"),
@@ -67,6 +83,64 @@ func (r *Repository) Create(ctx context.Context, link *domain.Link) error {
 	return nil
 }
 
+// CreateWithQuota atomically enforces monthly subscription entitlements, increments usage_counters,
+// inserts the short link, and attaches any requested tags inside a single PostgreSQL transaction.
+// Any failure (quota exceeded, duplicate short code, DB error, or tag failure) rolls back the entire
+// transaction so failed link creation never consumes quota and successful creation always accounts for it.
+func (r *Repository) CreateWithQuota(ctx context.Context, link *domain.Link, quota *domain.LinkQuotaCharge, tagNames []string) ([]string, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("begin create link with quota tx: %w", err))
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if quota != nil {
+		if err := reserveQuotaTx(ctx, tx, quota.OrgID, quota.PeriodYM, quota.LinksDelta, quota.CustomSlugDelta, 0); err != nil {
+			return nil, err
+		}
+	}
+
+	const insertQ = `
+		INSERT INTO links (
+			id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
+			utm_source, utm_medium, utm_campaign, utm_term,
+			is_active, is_archived, archived_at, expires_at, click_count, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, $5, $6, $7, $8,
+			$9, $10, $11, $12,
+			$13, $14, $15, $16, $17, $18, $19
+		)`
+	if _, err := tx.Exec(ctx, insertQ,
+		link.ID, link.ShortCode, link.DestinationURL, link.OwnerID, link.WorkspaceID, link.DomainID, link.DomainHost, link.Title,
+		link.UTM.UTMSource, link.UTM.UTMMedium, link.UTM.UTMCampaign, link.UTM.UTMTerm,
+		link.IsActive, link.IsArchived, link.ArchivedAt, link.ExpiresAt, link.ClickCount, link.CreatedAt, link.UpdatedAt,
+	); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, apperror.Conflict(apperror.CodeKeywordAlreadyExists, "Short code is already in use.", "custom_slug")
+		}
+		return nil, apperror.Internal(fmt.Errorf("insert link in quota tx: %w", err))
+	}
+
+	var attachedTags []string
+	if len(tagNames) > 0 && link.WorkspaceID != nil && *link.WorkspaceID != "" {
+		attachedTags, err = setLinkTagsTx(ctx, tx, *link.WorkspaceID, link.ID, tagNames, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("commit create link with quota tx: %w", err))
+	}
+
+	link.ShortURL = r.formatShortURL(link.DomainHost, link.ShortCode)
+	if len(attachedTags) > 0 {
+		link.Tags = attachedTags
+	}
+	return attachedTags, nil
+}
+
 func (r *Repository) GetByID(ctx context.Context, id string) (*domain.Link, error) {
 	const q = `
 		SELECT id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
@@ -78,7 +152,11 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*domain.Link, erro
 	if err != nil {
 		return nil, err
 	}
-	if tags, tErr := r.GetLinkTags(ctx, l.ID); tErr == nil && len(tags) > 0 {
+	tags, tErr := r.GetLinkTags(ctx, l.ID)
+	if tErr != nil {
+		return nil, tErr
+	}
+	if len(tags) > 0 {
 		l.Tags = tags
 	}
 	return l, nil
@@ -90,29 +168,13 @@ func (r *Repository) GetByShortCode(ctx context.Context, shortCode string) (*dom
 
 func (r *Repository) GetByHostAndShortCode(ctx context.Context, domainHost, shortCode string) (*domain.Link, error) {
 	host := strings.ToLower(strings.TrimSpace(domainHost))
-	if host != "" {
-		const qHost = `
-			SELECT id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
-			       utm_source, utm_medium, utm_campaign, utm_term,
-			       is_active, is_archived, archived_at, expires_at, click_count, created_at, updated_at
-			FROM links
-			WHERE domain_host = $1 AND short_code = $2`
-		l, err := r.scanSingleLink(ctx, qHost, host, shortCode)
-		if err == nil {
-			return l, nil
-		}
-		var appErr *apperror.AppError
-		if !errors.As(err, &appErr) || appErr.Code != apperror.CodeLinkNotFound {
-			return nil, err
-		}
-	}
-	const qDefault = `
+	const q = `
 		SELECT id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
 		       utm_source, utm_medium, utm_campaign, utm_term,
 		       is_active, is_archived, archived_at, expires_at, click_count, created_at, updated_at
 		FROM links
-		WHERE domain_host = '' AND short_code = $1`
-	return r.scanSingleLink(ctx, qDefault, shortCode)
+		WHERE domain_host = $1 AND short_code = $2`
+	return r.scanSingleLink(ctx, q, host, shortCode)
 }
 
 func (r *Repository) scanSingleLink(ctx context.Context, query string, args ...any) (*domain.Link, error) {
@@ -208,22 +270,53 @@ func (r *Repository) List(ctx context.Context, filter domain.LinkListFilter) (*d
 		offset = 0
 	}
 
-	listSQL := fmt.Sprintf(`
+	listWhere := append([]string(nil), where...)
+	listArgs := append([]any(nil), args...)
+	listIdx := idx
+
+	useCursor := false
+	if cursorTS, cursorID, ok := domain.DecodeLinkCursor(filter.Cursor); ok {
+		if _, parseErr := uuid.Parse(cursorID); parseErr == nil {
+			listWhere = append(listWhere, fmt.Sprintf("(created_at, id) < ($%d, $%d)", listIdx, listIdx+1))
+			listArgs = append(listArgs, cursorTS, cursorID)
+			listIdx += 2
+			offset = 0
+			useCursor = true
+		}
+	}
+
+	listWhereSQL := ""
+	if len(listWhere) > 0 {
+		listWhereSQL = " WHERE " + strings.Join(listWhere, " AND ")
+	}
+
+	var listSQL string
+	if useCursor {
+		listSQL = fmt.Sprintf(`
 		SELECT id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
 		       utm_source, utm_medium, utm_campaign, utm_term,
 		       is_active, is_archived, archived_at, expires_at, click_count, created_at, updated_at
 		FROM links%s
-		ORDER BY created_at DESC
-		LIMIT $%d OFFSET $%d`, whereSQL, idx, idx+1)
-	args = append(args, limit, offset)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $%d`, listWhereSQL, listIdx)
+		listArgs = append(listArgs, limit+1)
+	} else {
+		listSQL = fmt.Sprintf(`
+		SELECT id, short_code, destination_url, owner_id, workspace_id, domain_id, domain_host, title,
+		       utm_source, utm_medium, utm_campaign, utm_term,
+		       is_active, is_archived, archived_at, expires_at, click_count, created_at, updated_at
+		FROM links%s
+		ORDER BY created_at DESC, id DESC
+		LIMIT $%d OFFSET $%d`, listWhereSQL, listIdx, listIdx+1)
+		listArgs = append(listArgs, limit+1, offset)
+	}
 
-	rows, err := r.pool.Query(ctx, listSQL, args...)
+	rows, err := r.pool.Query(ctx, listSQL, listArgs...)
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("list links: %w", err))
 	}
-	defer rows.Close()
 
-	items := make([]domain.Link, 0)
+	items := make([]domain.Link, 0, limit)
 	for rows.Next() {
 		var l domain.Link
 		if err := rows.Scan(
@@ -231,23 +324,51 @@ func (r *Repository) List(ctx context.Context, filter domain.LinkListFilter) (*d
 			&l.UTM.UTMSource, &l.UTM.UTMMedium, &l.UTM.UTMCampaign, &l.UTM.UTMTerm,
 			&l.IsActive, &l.IsArchived, &l.ArchivedAt, &l.ExpiresAt, &l.ClickCount, &l.CreatedAt, &l.UpdatedAt,
 		); err != nil {
+			rows.Close()
 			return nil, apperror.Internal(fmt.Errorf("scan link row: %w", err))
 		}
 		l.ShortURL = r.formatShortURL(l.DomainHost, l.ShortCode)
-		if tags, tErr := r.GetLinkTags(ctx, l.ID); tErr == nil && len(tags) > 0 {
-			l.Tags = tags
-		}
 		items = append(items, l)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, apperror.Internal(fmt.Errorf("iterate link rows: %w", err))
+	}
+	rows.Close()
+
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+
+	if len(items) > 0 {
+		linkIDs := make([]string, len(items))
+		for i := range items {
+			linkIDs[i] = items[i].ID
+		}
+		tagsByLink, tErr := r.GetLinkTagsBatch(ctx, linkIDs)
+		if tErr != nil {
+			return nil, tErr
+		}
+		for i := range items {
+			if tags := tagsByLink[items[i].ID]; len(tags) > 0 {
+				items[i].Tags = tags
+			}
+		}
+	}
+
+	nextCursor := ""
+	if hasMore && len(items) > 0 {
+		last := items[len(items)-1]
+		nextCursor = domain.EncodeLinkCursor(last.CreatedAt, last.ID)
 	}
 
 	return &domain.LinkListResult{
-		Items:  items,
-		Total:  total,
-		Limit:  limit,
-		Offset: offset,
+		Items:      items,
+		Total:      total,
+		Limit:      limit,
+		Offset:     offset,
+		NextCursor: nextCursor,
 	}, nil
 }
 
@@ -265,11 +386,11 @@ func (r *Repository) Update(ctx context.Context, link *domain.Link) error {
 		    archived_at = $10,
 		    expires_at = $11,
 		    updated_at = $12
-		WHERE id = $1`
+		WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $13`
 	tag, err := r.pool.Exec(ctx, q,
 		link.ID, link.DestinationURL, link.Title,
 		link.UTM.UTMSource, link.UTM.UTMMedium, link.UTM.UTMCampaign, link.UTM.UTMTerm,
-		link.IsActive, link.IsArchived, link.ArchivedAt, link.ExpiresAt, link.UpdatedAt,
+		link.IsActive, link.IsArchived, link.ArchivedAt, link.ExpiresAt, link.UpdatedAt, link.OwnerID,
 	)
 	if err != nil {
 		return apperror.Internal(fmt.Errorf("update link: %w", err))
@@ -298,48 +419,240 @@ func (r *Repository) Delete(ctx context.Context, id string) (string, error) {
 }
 
 // RecordClicksBatch inserts click_events and atomically updates links.click_count inside one transaction.
+// Surviving links are locked in deterministic ascending UUID order to prevent deadlocks across concurrent
+// flush workers, and events targeting already-deleted links are filtered so one deleted link never poisons a batch.
 func (r *Repository) RecordClicksBatch(ctx context.Context, events []domain.ClickEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
+
+	candidateIDs := sortedValidLinkIDs(events)
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin click batch tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	batch := &pgx.Batch{}
-	counts := make(map[string]int64)
+	// Lock surviving link rows in deterministic ascending ID order to prevent 40P01 deadlocks
+	// and guard against concurrent DELETEs causing 23503 foreign-key failures mid-batch.
+	rows, err := tx.Query(ctx, `
+		SELECT id::text
+		FROM links
+		WHERE id = ANY($1::uuid[])
+		ORDER BY id ASC
+		FOR UPDATE`, candidateIDs)
+	if err != nil {
+		return fmt.Errorf("lock links for click batch: %w", err)
+	}
+	existing := make(map[string]struct{}, len(candidateIDs))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan locked link id: %w", err)
+		}
+		existing[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate locked link ids: %w", err)
+	}
+	rows.Close()
+
+	if len(existing) == 0 {
+		return tx.Commit(ctx)
+	}
+
+	prepared := buildClickBatchPayload(events, existing)
+	if len(prepared.linkIDs) == 0 {
+		return tx.Commit(ctx)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO click_events (link_id, clicked_at, visitor_hash, referrer_host, country_code, device_type, channel)
+		SELECT * FROM UNNEST(
+			$1::uuid[],
+			$2::timestamptz[],
+			$3::char(64)[],
+			$4::varchar(255)[],
+			$5::char(2)[],
+			$6::varchar(16)[],
+			$7::varchar(16)[]
+		)`,
+		prepared.linkIDs,
+		prepared.clickedAt,
+		prepared.visitorHash,
+		prepared.referrerHost,
+		prepared.countryCode,
+		prepared.deviceType,
+		prepared.channel,
+	); err != nil {
+		return fmt.Errorf("bulk insert click_events: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE links l
+		SET click_count = l.click_count + v.delta,
+		    qr_scan_count = l.qr_scan_count + v.qr_delta
+		FROM UNNEST($1::uuid[], $2::bigint[], $3::bigint[]) AS v(id, delta, qr_delta)
+		WHERE l.id = v.id`,
+		prepared.updateIDs,
+		prepared.updateDeltas,
+		prepared.updateQRDeltas,
+	); err != nil {
+		return fmt.Errorf("bulk update link counters: %w", err)
+	}
+
+	if len(prepared.rollupLinkIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO link_daily_stats (link_id, stat_date, channel, clicks)
+			SELECT * FROM UNNEST($1::uuid[], $2::date[], $3::varchar(16)[], $4::bigint[])
+			ON CONFLICT (link_id, stat_date, channel)
+			DO UPDATE SET clicks = link_daily_stats.clicks + EXCLUDED.clicks`,
+			prepared.rollupLinkIDs,
+			prepared.rollupDates,
+			prepared.rollupChannels,
+			prepared.rollupClicks,
+		); err != nil {
+			return fmt.Errorf("bulk upsert link_daily_stats: %w", err)
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+
+type clickBatchPayload struct {
+	linkIDs        []string
+	clickedAt      []time.Time
+	visitorHash    []string
+	referrerHost   []string
+	countryCode    []string
+	deviceType     []string
+	channel        []string
+	updateIDs      []string
+	updateDeltas   []int64
+	updateQRDeltas []int64
+	rollupLinkIDs  []string
+	rollupDates    []string
+	rollupChannels []string
+	rollupClicks   []int64
+}
+
+type dailyRollupKey struct {
+	linkID  string
+	date    string
+	channel string
+}
+
+func sortedValidLinkIDs(events []domain.ClickEvent) []string {
+	seen := make(map[string]struct{}, len(events))
+	out := make([]string, 0, len(events))
 	for _, ev := range events {
+		parsed, err := uuid.Parse(strings.TrimSpace(ev.LinkID))
+		if err != nil {
+			continue
+		}
+		canon := parsed.String()
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildClickBatchPayload(events []domain.ClickEvent, existing map[string]struct{}) clickBatchPayload {
+	p := clickBatchPayload{
+		linkIDs:      make([]string, 0, len(events)),
+		clickedAt:    make([]time.Time, 0, len(events)),
+		visitorHash:  make([]string, 0, len(events)),
+		referrerHost: make([]string, 0, len(events)),
+		countryCode:  make([]string, 0, len(events)),
+		deviceType:   make([]string, 0, len(events)),
+		channel:      make([]string, 0, len(events)),
+	}
+	counts := make(map[string]int64, len(existing))
+	qrCounts := make(map[string]int64, len(existing))
+	rollups := make(map[dailyRollupKey]int64, len(existing))
+
+	for _, ev := range events {
+		parsed, err := uuid.Parse(strings.TrimSpace(ev.LinkID))
+		if err != nil {
+			continue
+		}
+		canon := parsed.String()
+		if _, ok := existing[canon]; !ok {
+			continue
+		}
 		ch := ev.Channel
 		if ch == "" {
 			ch = domain.ChannelLinkClick
 		}
-		batch.Queue(`
-			INSERT INTO click_events (link_id, clicked_at, visitor_hash, referrer_host, country_code, device_type, channel)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-			ev.LinkID, ev.ClickedAt.UTC(), ev.VisitorHash, ev.ReferrerHost, ev.CountryCode, ev.DeviceType, ch,
-		)
-		counts[ev.LinkID]++
-	}
-	for linkID, delta := range counts {
-		batch.Queue(`UPDATE links SET click_count = click_count + $2 WHERE id = $1`, linkID, delta)
+		tsUTC := ev.ClickedAt.UTC()
+		p.linkIDs = append(p.linkIDs, canon)
+		p.clickedAt = append(p.clickedAt, tsUTC)
+		p.visitorHash = append(p.visitorHash, ev.VisitorHash)
+		p.referrerHost = append(p.referrerHost, ev.ReferrerHost)
+		p.countryCode = append(p.countryCode, ev.CountryCode)
+		p.deviceType = append(p.deviceType, ev.DeviceType)
+		p.channel = append(p.channel, ch)
+		counts[canon]++
+		if ch == domain.ChannelQRScan {
+			qrCounts[canon]++
+		}
+		rollups[dailyRollupKey{
+			linkID:  canon,
+			date:    tsUTC.Format("2006-01-02"),
+			channel: ch,
+		}]++
 	}
 
-	br := tx.SendBatch(ctx, batch)
-	for i := 0; i < batch.Len(); i++ {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
-			return fmt.Errorf("exec click batch item %d: %w", i, err)
+	p.updateIDs = make([]string, 0, len(counts))
+	for id := range counts {
+		p.updateIDs = append(p.updateIDs, id)
+	}
+	sort.Strings(p.updateIDs)
+	p.updateDeltas = make([]int64, len(p.updateIDs))
+	p.updateQRDeltas = make([]int64, len(p.updateIDs))
+	for i, id := range p.updateIDs {
+		p.updateDeltas[i] = counts[id]
+		p.updateQRDeltas[i] = qrCounts[id]
+	}
+
+	rollupKeys := make([]dailyRollupKey, 0, len(rollups))
+	for k := range rollups {
+		rollupKeys = append(rollupKeys, k)
+	}
+	sort.Slice(rollupKeys, func(i, j int) bool {
+		if rollupKeys[i].linkID != rollupKeys[j].linkID {
+			return rollupKeys[i].linkID < rollupKeys[j].linkID
 		}
+		if rollupKeys[i].date != rollupKeys[j].date {
+			return rollupKeys[i].date < rollupKeys[j].date
+		}
+		return rollupKeys[i].channel < rollupKeys[j].channel
+	})
+	p.rollupLinkIDs = make([]string, len(rollupKeys))
+	p.rollupDates = make([]string, len(rollupKeys))
+	p.rollupChannels = make([]string, len(rollupKeys))
+	p.rollupClicks = make([]int64, len(rollupKeys))
+	for i, k := range rollupKeys {
+		p.rollupLinkIDs[i] = k.linkID
+		p.rollupDates[i] = k.date
+		p.rollupChannels[i] = k.channel
+		p.rollupClicks[i] = rollups[k]
 	}
-	if err := br.Close(); err != nil {
-		return fmt.Errorf("close click batch: %w", err)
-	}
-	return tx.Commit(ctx)
+	return p
 }
 
-// GetLinkAnalytics aggregates daily counts, unique visitors, referrers, countries, and devices.
+// GetLinkAnalytics aggregates daily counts, unique visitors, referrers, countries, and devices
+// using consolidated single-pass GROUPING SETS and CTE queries.
 func (r *Repository) GetLinkAnalytics(ctx context.Context, linkID string, days int, now time.Time) (*domain.LinkAnalytics, error) {
 	link, err := r.GetByID(ctx, linkID)
 	if err != nil {
@@ -360,14 +673,6 @@ func (r *Repository) GetLinkAnalytics(ctx context.Context, linkID string, days i
 		Devices:      make([]domain.BreakdownItem, 0),
 	}
 
-	if err := r.pool.QueryRow(ctx, `
-		SELECT COUNT(*), COUNT(DISTINCT visitor_hash)
-		FROM click_events
-		WHERE link_id = $1 AND clicked_at >= $2`, linkID, since).
-		Scan(&result.TotalClicks, &result.UniqueVisitors); err != nil {
-		return nil, apperror.Internal(fmt.Errorf("query analytics totals: %w", err))
-	}
-
 	dailyMap := make(map[string]domain.DailyClickStat)
 	rows, err := r.pool.Query(ctx, `
 		SELECT TO_CHAR(clicked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
@@ -375,18 +680,27 @@ func (r *Repository) GetLinkAnalytics(ctx context.Context, linkID string, days i
 		       COUNT(DISTINCT visitor_hash)
 		FROM click_events
 		WHERE link_id = $1 AND clicked_at >= $2
-		GROUP BY day
-		ORDER BY day ASC`, linkID, since)
+		GROUP BY GROUPING SETS ((), (TO_CHAR(clicked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')))`, linkID, since)
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("query daily analytics: %w", err))
 	}
 	for rows.Next() {
-		var d domain.DailyClickStat
-		if err := rows.Scan(&d.Date, &d.Clicks, &d.UniqueVisitors); err != nil {
+		var day *string
+		var clicks, uniques int64
+		if err := rows.Scan(&day, &clicks, &uniques); err != nil {
 			rows.Close()
 			return nil, apperror.Internal(fmt.Errorf("scan daily analytics: %w", err))
 		}
-		dailyMap[d.Date] = d
+		if day == nil {
+			result.TotalClicks = clicks
+			result.UniqueVisitors = uniques
+		} else {
+			dailyMap[*day] = domain.DailyClickStat{Date: *day, Clicks: clicks, UniqueVisitors: uniques}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, apperror.Internal(fmt.Errorf("iterate daily analytics: %w", err))
 	}
 	rows.Close()
 
@@ -399,40 +713,48 @@ func (r *Repository) GetLinkAnalytics(ctx context.Context, linkID string, days i
 		}
 	}
 
-	if result.TopReferrers, err = r.queryBreakdown(ctx, `
-		SELECT referrer_host, COUNT(*) AS c
-		FROM click_events WHERE link_id = $1 AND clicked_at >= $2
-		GROUP BY referrer_host ORDER BY c DESC LIMIT 10`, linkID, since); err != nil {
-		return nil, err
+	dimRows, err := r.pool.Query(ctx, `
+		WITH filtered AS (
+			SELECT referrer_host, country_code, device_type
+			FROM click_events
+			WHERE link_id = $1 AND clicked_at >= $2
+		),
+		refs AS (
+			SELECT 'referrer' AS dim, referrer_host AS name, COUNT(*) AS cnt
+			FROM filtered GROUP BY referrer_host ORDER BY cnt DESC, referrer_host ASC LIMIT 10
+		),
+		countries AS (
+			SELECT 'country' AS dim, country_code AS name, COUNT(*) AS cnt
+			FROM filtered GROUP BY country_code ORDER BY cnt DESC, country_code ASC LIMIT 10
+		),
+		devs AS (
+			SELECT 'device' AS dim, device_type AS name, COUNT(*) AS cnt
+			FROM filtered GROUP BY device_type ORDER BY cnt DESC, device_type ASC LIMIT 10
+		)
+		SELECT dim, name, cnt FROM refs
+		UNION ALL SELECT dim, name, cnt FROM countries
+		UNION ALL SELECT dim, name, cnt FROM devs`, linkID, since)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("query link breakdowns: %w", err))
 	}
-	if result.TopCountries, err = r.queryBreakdown(ctx, `
-		SELECT country_code, COUNT(*) AS c
-		FROM click_events WHERE link_id = $1 AND clicked_at >= $2
-		GROUP BY country_code ORDER BY c DESC LIMIT 10`, linkID, since); err != nil {
-		return nil, err
+	defer dimRows.Close()
+	for dimRows.Next() {
+		var dim string
+		var item domain.BreakdownItem
+		if err := dimRows.Scan(&dim, &item.Name, &item.Count); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("scan link breakdown: %w", err))
+		}
+		switch dim {
+		case "referrer":
+			result.TopReferrers = append(result.TopReferrers, item)
+		case "country":
+			result.TopCountries = append(result.TopCountries, item)
+		case "device":
+			result.Devices = append(result.Devices, item)
+		}
 	}
-	if result.Devices, err = r.queryBreakdown(ctx, `
-		SELECT device_type, COUNT(*) AS c
-		FROM click_events WHERE link_id = $1 AND clicked_at >= $2
-		GROUP BY device_type ORDER BY c DESC LIMIT 10`, linkID, since); err != nil {
-		return nil, err
+	if err := dimRows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate link breakdowns: %w", err))
 	}
 	return result, nil
-}
-
-func (r *Repository) queryBreakdown(ctx context.Context, q, linkID string, since time.Time) ([]domain.BreakdownItem, error) {
-	rows, err := r.pool.Query(ctx, q, linkID, since)
-	if err != nil {
-		return nil, apperror.Internal(fmt.Errorf("query breakdown: %w", err))
-	}
-	defer rows.Close()
-	items := make([]domain.BreakdownItem, 0)
-	for rows.Next() {
-		var item domain.BreakdownItem
-		if err := rows.Scan(&item.Name, &item.Count); err != nil {
-			return nil, apperror.Internal(fmt.Errorf("scan breakdown: %w", err))
-		}
-		items = append(items, item)
-	}
-	return items, nil
 }

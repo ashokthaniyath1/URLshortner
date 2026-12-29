@@ -7,15 +7,17 @@ import (
 	"time"
 )
 
-// NormalizeHost strips any port suffix and lowercases an HTTP Host header.
+// NormalizeHost strips any port suffix, IPv6 brackets, trailing dot, and lowercases an HTTP Host header.
 func NormalizeHost(raw string) string {
 	h := strings.TrimSpace(strings.ToLower(raw))
 	if h == "" {
 		return ""
 	}
 	if host, _, err := net.SplitHostPort(h); err == nil {
-		return strings.TrimSuffix(host, ".")
+		h = host
 	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
 	return strings.TrimSuffix(h, ".")
 }
 

@@ -5,7 +5,7 @@ import type { User, WorkspaceSummary } from '../../types/api';
 type SettingsTab = 'billing' | 'profile' | 'apikeys' | 'bulk';
 
 interface SettingsPanelProps {
-  user: User;
+  user: User | null;
   workspace: WorkspaceSummary | null;
   onOpenBulkUpload: () => void;
 }
@@ -119,24 +119,28 @@ export function SettingsPanel({ user, workspace, onOpenBulkUpload }: SettingsPan
       ) : subTab === 'profile' ? (
         <div className="bg-[#FFFFFF] border border-[#E5E5E5] p-6 sm:p-8 space-y-5">
           <h2 className="text-lg font-semibold tracking-[-0.02em] text-[#111111]">Profile</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 text-xs">
-            <div className="space-y-1">
-              <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Email Address</span>
-              <div className="font-mono text-sm text-[#111111]">{user.email}</div>
+          {user ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 text-xs">
+              <div className="space-y-1">
+                <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Email Address</span>
+                <div className="font-mono text-sm text-[#111111]">{user.email}</div>
+              </div>
+              <div className="space-y-1">
+                <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Account Role</span>
+                <div className="font-mono text-sm uppercase text-[#111111]">{user.role}</div>
+              </div>
+              <div className="space-y-1">
+                <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">User ID</span>
+                <div className="font-mono text-xs text-[#858585] break-all">{user.id}</div>
+              </div>
+              <div className="space-y-1">
+                <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Member Since</span>
+                <div className="font-mono text-sm text-[#111111]">{user.created_at.slice(0, 10)}</div>
+              </div>
             </div>
-            <div className="space-y-1">
-              <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Account Role</span>
-              <div className="font-mono text-sm uppercase text-[#111111]">{user.role}</div>
-            </div>
-            <div className="space-y-1">
-              <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">User ID</span>
-              <div className="font-mono text-xs text-[#858585] break-all">{user.id}</div>
-            </div>
-            <div className="space-y-1">
-              <span className="font-mono uppercase tracking-[0.06em] text-[#858585]">Member Since</span>
-              <div className="font-mono text-sm text-[#111111]">{user.created_at.slice(0, 10)}</div>
-            </div>
-          </div>
+          ) : (
+            <p className="text-xs text-[#858585]">Internal workspace profile details will appear once loaded.</p>
+          )}
         </div>
       ) : subTab === 'apikeys' ? (
         <ApiKeysPanel />

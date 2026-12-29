@@ -34,6 +34,9 @@ Every `4xx` / `5xx` API response uses this uniform structure:
 | `KEYWORD_ALREADY_EXISTS` | `409` | Requested custom back-half is already claimed |
 | `LINK_NOT_FOUND` | `404` | Short code or link ID does not exist |
 | `LINK_INACTIVE_OR_EXPIRED` | `410` | Link is paused or past its `expires_at` timestamp |
+| `QUOTA_EXCEEDED` | `402` | Monthly link, custom back-half, QR code, or custom domain plan quota exhausted |
+| `SUBSCRIPTION_NOT_FOUND` | `402` | Organization subscription record is missing (entitlements fail closed; distinct from `500 INTERNAL_ERROR` DB failures) |
+| `SUBSCRIPTION_INACTIVE` | `402` | Organization subscription status is not `active` or `trialing` |
 | `RATE_LIMIT_EXCEEDED` | `429` | Client IP exceeded configured RPM bucket |
 | `INTERNAL_ERROR` | `500` | Unexpected server failure (internal details logged, never returned) |
 
@@ -94,16 +97,18 @@ Creates a new short link.
 
 ### `GET /api/v1/links`
 Lists links with filtering and pagination.
-- Query params: `q` (search slug/destination/title), `status` (`all|active|paused`), `has_utm` (`true|false`), `limit` (default `25`, max `100`), `offset` (default `0`).
+- Query params: `q` (search slug/destination/title), `status` (`all|active|paused|archived`), `has_utm` (`true|false`), `workspace_id`, `domain_id`, `tag`, `include_archived` (`true|false`), `limit` (default `25`, max `100`), `offset` (default `0`), `cursor` (optional opaque keyset cursor returned in `next_cursor` for `O(log N)` deep pagination; takes precedence over `offset`).
 - **Response `200 OK`**:
 ```json
 {
   "items": [ /* Link objects */ ],
   "total": 4,
   "limit": 25,
-  "offset": 0
+  "offset": 0,
+  "next_cursor": "2026-12-19T11:30:00Z|5b1f3b8c-1f2e-4c9d-9a4e-8e5c0a1b2c3d"
 }
 ```
+(`next_cursor` is omitted when there are no further pages.)
 
 ### `GET /api/v1/links/:id`
 Returns a single link object (`200 OK` or `404 Not Found`).
@@ -159,3 +164,5 @@ Query param `days` (`1..90`, default `14`).
 - `DELETE /api/v1/api-keys/:id` — JWT-only; revokes an API key (`204 No Content`).
 
 > Anonymous `POST /api/v1/links` requests remain supported under a stricter IP rate limit (`RATE_LIMIT_ANON_WRITE_RPM`), require `bot_token` when `TURNSTILE_SECRET_KEY` is configured, and are capped to a maximum 7-day expiration (`ANON_LINK_MAX_TTL_DAYS`). All link management (`GET`/`PATCH`/`DELETE /api/v1/links*`) and analytics endpoints require authentication and enforce tenant ownership (returning `404` on cross-tenant access).
+>
+> **Internal Workspace Mode (`INTERNAL_AUTH_ENABLED=true`, opt-in, default `false`):** For trusted internal-only deployments, enabling `INTERNAL_AUTH_ENABLED=true` idempotently provisions a default internal user (`INTERNAL_USER_EMAIL`, default `internal@relay.local`) and shared internal workspace (`enterprise` operational entitlements) at startup, and authenticates API requests that omit an `Authorization` header as that internal principal. Explicit `Authorization: Bearer ...` headers (JWTs or scoped `ltl_live_` API keys) are still strictly validated and scope-enforced.

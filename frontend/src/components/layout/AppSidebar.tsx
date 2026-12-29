@@ -6,9 +6,7 @@ export type WorkspaceSection =
   | 'qr'
   | 'pages'
   | 'analytics'
-  | 'campaigns'
   | 'domains'
-  | 'integrations'
   | 'settings';
 
 interface NavItem {
@@ -71,16 +69,6 @@ const PRIMARY_ITEMS: NavItem[] = [
     ),
   },
   {
-    key: 'campaigns',
-    label: 'Campaigns',
-    icon: (
-      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="square">
-        <path d="M3 11l18-7v16l-18-7v-2z" />
-        <path d="M7 13.5l1.5 5.5" />
-      </svg>
-    ),
-  },
-  {
     key: 'domains',
     label: 'Custom domains',
     icon: (
@@ -94,19 +82,6 @@ const PRIMARY_ITEMS: NavItem[] = [
 ];
 
 const SECONDARY_ITEMS: NavItem[] = [
-  {
-    key: 'integrations',
-    label: 'Integrations',
-    badge: 'M8',
-    icon: (
-      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="square">
-        <rect x="3" y="3" width="7" height="7" />
-        <rect x="14" y="3" width="7" height="7" />
-        <rect x="3" y="14" width="7" height="7" />
-        <rect x="14" y="14" width="7" height="7" />
-      </svg>
-    ),
-  },
   {
     key: 'settings',
     label: 'Settings',

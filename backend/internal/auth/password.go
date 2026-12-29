@@ -79,3 +79,12 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	}
 	return false, nil
 }
+
+// VerifyDummyPassword performs an Argon2id derivation with the exact production cost parameters
+// to equalize login response timing when a queried email address does not exist.
+func VerifyDummyPassword(password string) {
+	var dummySalt [argonSaltLen]byte
+	var dummyHash [argonKeyLen]byte
+	computed := argon2.IDKey([]byte(password), dummySalt[:], argonIterations, argonMemory, argonParallelism, argonKeyLen)
+	_ = subtle.ConstantTimeCompare(computed, dummyHash[:])
+}

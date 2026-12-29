@@ -82,6 +82,61 @@ func (r *Repository) Create(_ context.Context, link *domain.Link) error {
 	return nil
 }
 
+// CreateWithQuota mirrors the single-transaction PostgreSQL CreateWithQuota semantics:
+// entitlement verification, quota enforcement, slug uniqueness check, link insertion,
+// tag attachment, and usage increment all execute atomically under one mutex acquisition.
+func (r *Repository) CreateWithQuota(_ context.Context, link *domain.Link, quota *domain.LinkQuotaCharge, tagNames []string) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var (
+		t        *tenancyStore
+		usageKey string
+		nextU    domain.UsageCounter
+	)
+	if quota != nil {
+		t = r.ensureTenancy()
+		ent, ok := t.entitlements[quota.OrgID]
+		if !ok {
+			return nil, apperror.PaymentRequired(apperror.CodeSubscriptionNotFound, "Organization subscription record was not found.")
+		}
+		usageKey = quota.OrgID + "|" + quota.PeriodYM
+		u := t.usage[usageKey]
+		u.OrgID = quota.OrgID
+		u.PeriodYM = quota.PeriodYM
+		if err := ent.CheckQuota(u, quota.LinksDelta, quota.CustomSlugDelta, 0); err != nil {
+			return nil, err
+		}
+		nextU = u
+		nextU.LinksCreated += quota.LinksDelta
+		nextU.CustomBackhalvesUsed += quota.CustomSlugDelta
+	}
+
+	key := slugKey(link.DomainHost, link.ShortCode)
+	if _, exists := r.bySlug[key]; exists {
+		return nil, apperror.Conflict(apperror.CodeKeywordAlreadyExists, "Short code is already in use.", "custom_slug")
+	}
+
+	cp := cloneLink(link)
+	cp.ShortURL = r.formatShortURL(cp.DomainHost, cp.ShortCode)
+	var cleanTags []string
+	if len(tagNames) > 0 && link.WorkspaceID != nil && *link.WorkspaceID != "" {
+		cleanTags = r.attachLinkTagsLocked(*link.WorkspaceID, cp.ID, tagNames)
+		cp.Tags = append([]string(nil), cleanTags...)
+	}
+
+	r.byID[cp.ID] = cp
+	r.bySlug[key] = cp.ID
+	if quota != nil {
+		t.usage[usageKey] = nextU
+	}
+	link.ShortURL = cp.ShortURL
+	if len(cleanTags) > 0 {
+		link.Tags = cleanTags
+	}
+	return cleanTags, nil
+}
+
 func (r *Repository) GetByID(_ context.Context, id string) (*domain.Link, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -99,12 +154,7 @@ func (r *Repository) GetByShortCode(_ context.Context, shortCode string) (*domai
 func (r *Repository) GetByHostAndShortCode(_ context.Context, domainHost, shortCode string) (*domain.Link, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if h := strings.ToLower(strings.TrimSpace(domainHost)); h != "" {
-		if id, ok := r.bySlug[slugKey(h, shortCode)]; ok {
-			return cloneLink(r.byID[id]), nil
-		}
-	}
-	id, ok := r.bySlug[slugKey("", shortCode)]
+	id, ok := r.bySlug[slugKey(domainHost, shortCode)]
 	if !ok {
 		return nil, apperror.NotFound(apperror.CodeLinkNotFound, "Short link not found.")
 	}
@@ -173,6 +223,9 @@ func (r *Repository) List(_ context.Context, filter domain.LinkListFilter) (*dom
 	}
 
 	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+			return matched[i].ID > matched[j].ID
+		}
 		return matched[i].CreatedAt.After(matched[j].CreatedAt)
 	})
 
@@ -181,6 +234,34 @@ func (r *Repository) List(_ context.Context, filter domain.LinkListFilter) (*dom
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
+
+	if cursorTS, cursorID, ok := domain.DecodeLinkCursor(filter.Cursor); ok {
+		filtered := make([]domain.Link, 0, limit)
+		hasMore := false
+		for _, item := range matched {
+			if item.CreatedAt.Before(cursorTS) || (item.CreatedAt.Equal(cursorTS) && item.ID < cursorID) {
+				if len(filtered) < limit {
+					filtered = append(filtered, item)
+				} else {
+					hasMore = true
+					break
+				}
+			}
+		}
+		nextCursor := ""
+		if hasMore && len(filtered) > 0 {
+			last := filtered[len(filtered)-1]
+			nextCursor = domain.EncodeLinkCursor(last.CreatedAt, last.ID)
+		}
+		return &domain.LinkListResult{
+			Items:      filtered,
+			Total:      total,
+			Limit:      limit,
+			Offset:     0,
+			NextCursor: nextCursor,
+		}, nil
+	}
+
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
@@ -189,14 +270,22 @@ func (r *Repository) List(_ context.Context, filter domain.LinkListFilter) (*dom
 		return &domain.LinkListResult{Items: []domain.Link{}, Total: total, Limit: limit, Offset: offset}, nil
 	}
 	end := offset + limit
+	hasMore := end < total
 	if end > total {
 		end = total
 	}
+	items := matched[offset:end]
+	nextCursor := ""
+	if hasMore && len(items) > 0 {
+		last := items[len(items)-1]
+		nextCursor = domain.EncodeLinkCursor(last.CreatedAt, last.ID)
+	}
 	return &domain.LinkListResult{
-		Items:  matched[offset:end],
-		Total:  total,
-		Limit:  limit,
-		Offset: offset,
+		Items:      items,
+		Total:      total,
+		Limit:      limit,
+		Offset:     offset,
+		NextCursor: nextCursor,
 	}, nil
 }
 

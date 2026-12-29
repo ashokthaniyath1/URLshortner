@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -68,6 +69,9 @@ func (r *Repository) loadPageBlocks(ctx context.Context, pageID string) ([]domai
 		}
 		blocks = append(blocks, b)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate page blocks: %w", err))
+	}
 	return blocks, nil
 }
 
@@ -112,6 +116,42 @@ func (r *Repository) IncrementPageViews(ctx context.Context, pageID string) erro
 	return err
 }
 
+// FlushPageViewsBatch applies aggregated page view increments in deterministic ascending ID order
+// using one bulk UNNEST UPDATE statement to eliminate per-request row-lock contention on viral pages.
+func (r *Repository) FlushPageViewsBatch(ctx context.Context, deltas map[string]int64) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(deltas))
+	for id, d := range deltas {
+		if d > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	counts := make([]int64, len(ids))
+	for i, id := range ids {
+		counts[i] = deltas[id]
+	}
+
+	_, err := r.pool.Exec(ctx, `
+		UPDATE landing_pages lp
+		SET view_count = lp.view_count + v.delta
+		FROM (
+			SELECT id, delta
+			FROM UNNEST($1::uuid[], $2::bigint[]) AS t(id, delta)
+			ORDER BY id ASC
+		) v
+		WHERE lp.id = v.id`, ids, counts)
+	if err != nil {
+		return fmt.Errorf("flush page views batch: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) ListPagesByWorkspace(ctx context.Context, workspaceID string) ([]domain.LandingPage, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT id, workspace_id, slug, title, bio, theme, is_published, view_count, created_at, updated_at
@@ -119,22 +159,63 @@ func (r *Repository) ListPagesByWorkspace(ctx context.Context, workspaceID strin
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("list pages: %w", err))
 	}
-	defer rows.Close()
 	out := make([]domain.LandingPage, 0)
+	pageIDs := make([]string, 0)
 	for rows.Next() {
 		var p domain.LandingPage
 		if err := rows.Scan(&p.ID, &p.WorkspaceID, &p.Slug, &p.Title, &p.Bio, &p.Theme, &p.IsPublished, &p.ViewCount, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			rows.Close()
 			return nil, apperror.Internal(fmt.Errorf("scan page: %w", err))
 		}
-		blocks, bErr := r.loadPageBlocks(ctx, p.ID)
-		if bErr != nil {
-			return nil, bErr
-		}
-		p.Blocks = blocks
+		p.Blocks = make([]domain.PageBlock, 0)
 		p.PublicURL = r.baseShortURL + "/p/" + p.Slug
 		out = append(out, p)
+		pageIDs = append(pageIDs, p.ID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, apperror.Internal(fmt.Errorf("iterate pages: %w", err))
+	}
+	rows.Close()
+
+	if len(pageIDs) == 0 {
+		return out, nil
+	}
+
+	blocksByPage, err := r.loadPageBlocksBatch(ctx, pageIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if blocks, ok := blocksByPage[out[i].ID]; ok {
+			out[i].Blocks = blocks
+		}
 	}
 	return out, nil
+}
+
+func (r *Repository) loadPageBlocksBatch(ctx context.Context, pageIDs []string) (map[string][]domain.PageBlock, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, page_id, position, block_type, label, url, body, is_visible
+		FROM page_blocks
+		WHERE page_id = ANY($1::uuid[])
+		ORDER BY page_id, position ASC`, pageIDs)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("batch list page blocks: %w", err))
+	}
+	defer rows.Close()
+	byPage := make(map[string][]domain.PageBlock, len(pageIDs))
+	for rows.Next() {
+		var b domain.PageBlock
+		if err := rows.Scan(&b.ID, &b.PageID, &b.Position, &b.BlockType, &b.Label, &b.URL, &b.Body, &b.IsVisible); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("scan batch page block: %w", err))
+		}
+		byPage[b.PageID] = append(byPage[b.PageID], b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate batch page blocks: %w", err))
+	}
+	return byPage, nil
 }
 
 func (r *Repository) UpdatePage(ctx context.Context, page *domain.LandingPage) error {
@@ -224,6 +305,9 @@ func (r *Repository) loadCampaignLinks(ctx context.Context, campaignID string) (
 		total += cl.ClickCount
 		links = append(links, cl)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, apperror.Internal(fmt.Errorf("iterate campaign links: %w", err))
+	}
 	return links, total, nil
 }
 
@@ -260,22 +344,69 @@ func (r *Repository) ListCampaignsByWorkspace(ctx context.Context, workspaceID s
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("list campaigns: %w", err))
 	}
-	defer rows.Close()
 	out := make([]domain.Campaign, 0)
+	campaignIDs := make([]string, 0)
 	for rows.Next() {
 		var c domain.Campaign
 		if err := rows.Scan(&c.ID, &c.WorkspaceID, &c.Name, &c.Description, &c.DefaultUTMSource, &c.DefaultUTMMedium, &c.DefaultUTMCampaign, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			rows.Close()
 			return nil, apperror.Internal(fmt.Errorf("scan campaign: %w", err))
 		}
-		links, total, lErr := r.loadCampaignLinks(ctx, c.ID)
-		if lErr != nil {
-			return nil, lErr
-		}
-		c.Links = links
-		c.TotalClicks = total
+		c.Links = make([]domain.CampaignLink, 0)
 		out = append(out, c)
+		campaignIDs = append(campaignIDs, c.ID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, apperror.Internal(fmt.Errorf("iterate campaigns: %w", err))
+	}
+	rows.Close()
+
+	if len(campaignIDs) == 0 {
+		return out, nil
+	}
+
+	linksByCamp, totalsByCamp, err := r.loadCampaignLinksBatch(ctx, campaignIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if links, ok := linksByCamp[out[i].ID]; ok {
+			out[i].Links = links
+			out[i].TotalClicks = totalsByCamp[out[i].ID]
+		}
 	}
 	return out, nil
+}
+
+func (r *Repository) loadCampaignLinksBatch(ctx context.Context, campaignIDs []string) (map[string][]domain.CampaignLink, map[string]int64, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT cl.campaign_id::text, l.id, l.short_code, l.domain_host, l.destination_url, cl.channel_label, l.click_count
+		FROM campaign_links cl
+		JOIN links l ON l.id = cl.link_id
+		WHERE cl.campaign_id = ANY($1::uuid[])
+		ORDER BY cl.created_at DESC`, campaignIDs)
+	if err != nil {
+		return nil, nil, apperror.Internal(fmt.Errorf("batch list campaign links: %w", err))
+	}
+	defer rows.Close()
+	linksByCamp := make(map[string][]domain.CampaignLink, len(campaignIDs))
+	totalsByCamp := make(map[string]int64, len(campaignIDs))
+	for rows.Next() {
+		var campID string
+		var cl domain.CampaignLink
+		var host string
+		if err := rows.Scan(&campID, &cl.LinkID, &cl.ShortCode, &host, &cl.DestinationURL, &cl.ChannelLabel, &cl.ClickCount); err != nil {
+			return nil, nil, apperror.Internal(fmt.Errorf("scan batch campaign link: %w", err))
+		}
+		cl.ShortURL = r.formatShortURL(host, cl.ShortCode)
+		linksByCamp[campID] = append(linksByCamp[campID], cl)
+		totalsByCamp[campID] += cl.ClickCount
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, apperror.Internal(fmt.Errorf("iterate batch campaign links: %w", err))
+	}
+	return linksByCamp, totalsByCamp, nil
 }
 
 func (r *Repository) AttachCampaignLink(ctx context.Context, campaignID, linkID, channelLabel string) error {

@@ -71,10 +71,10 @@ func (r *Repository) ListWorkspacesByUser(ctx context.Context, userID, periodYM 
 			w.id, w.org_id, w.slug, w.name, w.created_at, w.updated_at,
 			o.id, o.slug, o.name, o.plan_tier, o.created_at, o.updated_at,
 			wm.role,
-			COALESCE(s.plan_tier, 'free'), COALESCE(s.status, 'active'),
-			COALESCE(s.monthly_links_limit, 50), COALESCE(s.monthly_custom_backhalves_limit, 3),
-			COALESCE(s.monthly_qr_codes_limit, 2), COALESCE(s.max_custom_domains, 1),
-			COALESCE(s.analytics_retention_days, 30),
+			COALESCE(s.plan_tier, ''), COALESCE(s.status, 'missing'),
+			COALESCE(s.monthly_links_limit, 0), COALESCE(s.monthly_custom_backhalves_limit, 0),
+			COALESCE(s.monthly_qr_codes_limit, 0), COALESCE(s.max_custom_domains, 0),
+			COALESCE(s.analytics_retention_days, 0),
 			COALESCE(u.links_created, 0), COALESCE(u.custom_backhalves_used, 0), COALESCE(u.qr_codes_created, 0)
 		FROM workspace_memberships wm
 		JOIN workspaces w ON w.id = wm.workspace_id
@@ -109,6 +109,9 @@ func (r *Repository) ListWorkspacesByUser(ctx context.Context, userID, periodYM 
 		s.Usage.PeriodYM = periodYM
 		out = append(out, s)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate workspaces: %w", err))
+	}
 	return out, nil
 }
 
@@ -119,10 +122,10 @@ func (r *Repository) GetWorkspaceForUser(ctx context.Context, userID, workspaceI
 			w.id, w.org_id, w.slug, w.name, w.created_at, w.updated_at,
 			o.id, o.slug, o.name, o.plan_tier, o.created_at, o.updated_at,
 			wm.role,
-			COALESCE(s.plan_tier, 'free'), COALESCE(s.status, 'active'),
-			COALESCE(s.monthly_links_limit, 50), COALESCE(s.monthly_custom_backhalves_limit, 3),
-			COALESCE(s.monthly_qr_codes_limit, 2), COALESCE(s.max_custom_domains, 1),
-			COALESCE(s.analytics_retention_days, 30),
+			COALESCE(s.plan_tier, ''), COALESCE(s.status, 'missing'),
+			COALESCE(s.monthly_links_limit, 0), COALESCE(s.monthly_custom_backhalves_limit, 0),
+			COALESCE(s.monthly_qr_codes_limit, 0), COALESCE(s.max_custom_domains, 0),
+			COALESCE(s.analytics_retention_days, 0),
 			COALESCE(u.links_created, 0), COALESCE(u.custom_backhalves_used, 0), COALESCE(u.qr_codes_created, 0)
 		FROM workspace_memberships wm
 		JOIN workspaces w ON w.id = wm.workspace_id
@@ -160,7 +163,13 @@ func (r *Repository) GetWorkspaceForUser(ctx context.Context, userID, workspaceI
 func (r *Repository) CreateWorkspace(ctx context.Context, ws *domain.Workspace, userID string) error {
 	var role string
 	err := r.pool.QueryRow(ctx, `SELECT role FROM org_memberships WHERE org_id = $1 AND user_id = $2`, ws.OrgID, userID).Scan(&role)
-	if err != nil || (role != domain.OrgRoleOwner && role != domain.OrgRoleAdmin) {
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperror.Forbidden(apperror.CodeForbidden, "Only organization owners or admins can create workspaces.")
+		}
+		return apperror.Internal(fmt.Errorf("query org membership: %w", err))
+	}
+	if role != domain.OrgRoleOwner && role != domain.OrgRoleAdmin {
 		return apperror.Forbidden(apperror.CodeForbidden, "Only organization owners or admins can create workspaces.")
 	}
 	tx, err := r.pool.Begin(ctx)
@@ -186,33 +195,149 @@ func (r *Repository) CreateWorkspace(ctx context.Context, ws *domain.Workspace, 
 	return tx.Commit(ctx)
 }
 
+// GetEntitlementsAndUsage fetches the organization's subscription entitlements and monthly usage.
+// It fails closed on both database errors (500 INTERNAL_ERROR) and genuinely missing subscription
+// records (402 SUBSCRIPTION_NOT_FOUND). A missing usage_counters row for a fresh billing month is
+// legitimately treated as zero usage, while any DB error querying usage_counters fails closed.
 func (r *Repository) GetEntitlementsAndUsage(ctx context.Context, orgID, periodYM string) (domain.PlanEntitlements, domain.UsageCounter, error) {
-	ent := domain.DefaultFreeEntitlements()
-	u := domain.UsageCounter{OrgID: orgID, PeriodYM: periodYM}
+	if strings.TrimSpace(orgID) == "" || strings.TrimSpace(periodYM) == "" {
+		return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.Internal(fmt.Errorf("orgID and periodYM are required"))
+	}
 
-	_ = r.pool.QueryRow(ctx, `
+	var ent domain.PlanEntitlements
+	err := r.pool.QueryRow(ctx, `
 		SELECT plan_tier, status, monthly_links_limit, monthly_custom_backhalves_limit,
 		       monthly_qr_codes_limit, max_custom_domains, analytics_retention_days
 		FROM subscriptions WHERE org_id = $1`, orgID).Scan(
 		&ent.PlanTier, &ent.Status, &ent.MonthlyLinksLimit, &ent.MonthlyCustomBackhalvesLimit,
 		&ent.MonthlyQRCodesLimit, &ent.MaxCustomDomains, &ent.AnalyticsRetentionDays,
 	)
-	_ = r.pool.QueryRow(ctx, `
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.PaymentRequired(
+				apperror.CodeSubscriptionNotFound,
+				"Organization subscription record was not found.",
+			)
+		}
+		return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.Internal(fmt.Errorf("query subscription entitlements: %w", err))
+	}
+
+	u := domain.UsageCounter{OrgID: orgID, PeriodYM: periodYM}
+	err = r.pool.QueryRow(ctx, `
 		SELECT links_created, custom_backhalves_used, qr_codes_created
 		FROM usage_counters WHERE org_id = $1 AND period_ym = $2`, orgID, periodYM).Scan(
 		&u.LinksCreated, &u.CustomBackhalvesUsed, &u.QRCodesCreated,
 	)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return domain.PlanEntitlements{}, domain.UsageCounter{}, apperror.Internal(fmt.Errorf("query usage counters: %w", err))
+	}
 	return ent, u, nil
 }
 
+// reserveQuotaTx locks the organization's subscription (FOR SHARE) and monthly usage row (FOR UPDATE),
+// enforces fail-closed entitlement and quota checks, and applies an atomic conditional UPDATE inside tx.
+func reserveQuotaTx(ctx context.Context, tx pgx.Tx, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error {
+	if strings.TrimSpace(orgID) == "" || strings.TrimSpace(periodYM) == "" {
+		return apperror.Internal(fmt.Errorf("orgID and periodYM are required for quota reservation"))
+	}
+	if linksDelta < 0 || customSlugDelta < 0 || qrDelta < 0 {
+		return apperror.Internal(fmt.Errorf("quota reservation deltas must be non-negative"))
+	}
+
+	var ent domain.PlanEntitlements
+	err := tx.QueryRow(ctx, `
+		SELECT plan_tier, status, monthly_links_limit, monthly_custom_backhalves_limit,
+		       monthly_qr_codes_limit, max_custom_domains, analytics_retention_days
+		FROM subscriptions
+		WHERE org_id = $1
+		FOR SHARE`, orgID).Scan(
+		&ent.PlanTier, &ent.Status, &ent.MonthlyLinksLimit, &ent.MonthlyCustomBackhalvesLimit,
+		&ent.MonthlyQRCodesLimit, &ent.MaxCustomDomains, &ent.AnalyticsRetentionDays,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperror.PaymentRequired(apperror.CodeSubscriptionNotFound, "Organization subscription record was not found.")
+		}
+		return apperror.Internal(fmt.Errorf("query subscription entitlements in quota tx: %w", err))
+	}
+
+	// Validate subscription status and limit integrity before mutating usage_counters.
+	if err := ent.CheckQuota(domain.UsageCounter{}, 0, 0, 0); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO usage_counters (org_id, period_ym, links_created, custom_backhalves_used, qr_codes_created)
+		VALUES ($1, $2, 0, 0, 0)
+		ON CONFLICT (org_id, period_ym) DO NOTHING`, orgID, periodYM); err != nil {
+		return apperror.Internal(fmt.Errorf("ensure usage counter row: %w", err))
+	}
+
+	u := domain.UsageCounter{OrgID: orgID, PeriodYM: periodYM}
+	if err := tx.QueryRow(ctx, `
+		SELECT links_created, custom_backhalves_used, qr_codes_created
+		FROM usage_counters
+		WHERE org_id = $1 AND period_ym = $2
+		FOR UPDATE`, orgID, periodYM).Scan(&u.LinksCreated, &u.CustomBackhalvesUsed, &u.QRCodesCreated); err != nil {
+		return apperror.Internal(fmt.Errorf("lock usage counters: %w", err))
+	}
+
+	if err := ent.CheckQuota(u, linksDelta, customSlugDelta, qrDelta); err != nil {
+		return err
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE usage_counters
+		SET links_created = links_created + $3,
+		    custom_backhalves_used = custom_backhalves_used + $4,
+		    qr_codes_created = qr_codes_created + $5
+		WHERE org_id = $1
+		  AND period_ym = $2
+		  AND ($3 = 0 OR links_created + $3 <= $6)
+		  AND ($4 = 0 OR custom_backhalves_used + $4 <= $7)
+		  AND ($5 = 0 OR qr_codes_created + $5 <= $8)`,
+		orgID, periodYM,
+		linksDelta, customSlugDelta, qrDelta,
+		ent.MonthlyLinksLimit, ent.MonthlyCustomBackhalvesLimit, ent.MonthlyQRCodesLimit,
+	)
+	if err != nil {
+		return apperror.Internal(fmt.Errorf("update usage counters: %w", err))
+	}
+	if tag.RowsAffected() != 1 {
+		return apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Monthly plan quota limit reached.")
+	}
+	return nil
+}
+
+// ConsumeQuota atomically checks monthly plan limits and increments usage_counters inside a single transaction.
+func (r *Repository) ConsumeQuota(ctx context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return apperror.Internal(fmt.Errorf("begin quota tx: %w", err))
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := reserveQuotaTx(ctx, tx, orgID, periodYM, linksDelta, customSlugDelta, qrDelta); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return apperror.Internal(fmt.Errorf("commit quota tx: %w", err))
+	}
+	return nil
+}
+
 func (r *Repository) IncrementUsage(ctx context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error {
+	if strings.TrimSpace(orgID) == "" || strings.TrimSpace(periodYM) == "" {
+		return apperror.Internal(fmt.Errorf("orgID and periodYM are required to update usage"))
+	}
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO usage_counters (org_id, period_ym, links_created, custom_backhalves_used, qr_codes_created)
-		VALUES ($1, $2, $3, $4, $5)
+		VALUES ($1, $2, GREATEST(0, $3), GREATEST(0, $4), GREATEST(0, $5))
 		ON CONFLICT (org_id, period_ym) DO UPDATE SET
-			links_created = usage_counters.links_created + EXCLUDED.links_created,
-			custom_backhalves_used = usage_counters.custom_backhalves_used + EXCLUDED.custom_backhalves_used,
-			qr_codes_created = usage_counters.qr_codes_created + EXCLUDED.qr_codes_created`,
+			links_created = GREATEST(0, usage_counters.links_created + $3),
+			custom_backhalves_used = GREATEST(0, usage_counters.custom_backhalves_used + $4),
+			qr_codes_created = GREATEST(0, usage_counters.qr_codes_created + $5)`,
 		orgID, periodYM, linksDelta, customSlugDelta, qrDelta,
 	)
 	if err != nil {
@@ -293,6 +418,9 @@ func (r *Repository) ListCustomDomainsByWorkspace(ctx context.Context, workspace
 		}
 		out = append(out, d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate custom domains: %w", err))
+	}
 	return out, nil
 }
 
@@ -352,6 +480,9 @@ func (r *Repository) ListTagsByWorkspace(ctx context.Context, workspaceID string
 		}
 		out = append(out, tg)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate tags: %w", err))
+	}
 	return out, nil
 }
 
@@ -373,8 +504,21 @@ func (r *Repository) SetLinkTags(ctx context.Context, workspaceID, linkID string
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `DELETE FROM link_tags WHERE link_id = $1`, linkID); err != nil {
-		return nil, apperror.Internal(fmt.Errorf("clear link tags: %w", err))
+	clean, err := setLinkTagsTx(ctx, tx, workspaceID, linkID, tagNames, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("commit link tags: %w", err))
+	}
+	return clean, nil
+}
+
+func setLinkTagsTx(ctx context.Context, tx pgx.Tx, workspaceID, linkID string, tagNames []string, clearExisting bool) ([]string, error) {
+	if clearExisting {
+		if _, err := tx.Exec(ctx, `DELETE FROM link_tags WHERE link_id = $1`, linkID); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("clear link tags: %w", err))
+		}
 	}
 
 	clean := make([]string, 0, len(tagNames))
@@ -404,9 +548,6 @@ func (r *Repository) SetLinkTags(ctx context.Context, workspaceID, linkID string
 		}
 		clean = append(clean, name)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, apperror.Internal(fmt.Errorf("commit link tags: %w", err))
-	}
 	return clean, nil
 }
 
@@ -426,6 +567,38 @@ func (r *Repository) GetLinkTags(ctx context.Context, linkID string) ([]string, 
 			return nil, apperror.Internal(fmt.Errorf("scan link tag: %w", err))
 		}
 		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate link tags: %w", err))
+	}
+	return out, nil
+}
+
+// GetLinkTagsBatch loads tags for a slice of link IDs in a single query (eliminating N+1 queries).
+func (r *Repository) GetLinkTagsBatch(ctx context.Context, linkIDs []string) (map[string][]string, error) {
+	if len(linkIDs) == 0 {
+		return map[string][]string{}, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT lt.link_id::text, t.name
+		FROM link_tags lt
+		JOIN tags t ON t.id = lt.tag_id
+		WHERE lt.link_id = ANY($1::uuid[])
+		ORDER BY lt.link_id, t.name ASC`, linkIDs)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("batch get link tags: %w", err))
+	}
+	defer rows.Close()
+	out := make(map[string][]string, len(linkIDs))
+	for rows.Next() {
+		var linkID, name string
+		if err := rows.Scan(&linkID, &name); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("scan batch link tag: %w", err))
+		}
+		out[linkID] = append(out[linkID], name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate batch link tags: %w", err))
 	}
 	return out, nil
 }

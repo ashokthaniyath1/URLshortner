@@ -92,6 +92,41 @@ func TestValidateDestinationURL(t *testing.T) {
 			wantCode: apperror.CodeSSRFBlockedHost,
 		},
 		{
+			name:     "ssrf decimal integer loopback",
+			raw:      "http://2130706433/admin",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "ssrf decimal integer cloud metadata",
+			raw:      "http://2852039166/latest/meta-data",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "ssrf hex loopback",
+			raw:      "http://0x7f000001/secret",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "ssrf octal loopback",
+			raw:      "http://0177.0.0.1/secret",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "ssrf shorthand loopback",
+			raw:      "http://127.1/secret",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "ssrf bare metadata host",
+			raw:      "http://metadata.goog/computeMetadata/v1/",
+			wantCode: apperror.CodeSSRFBlockedHost,
+		},
+		{
+			name:     "control characters rejected",
+			raw:      "https://example.com/ok\r\nX-Injected: 1",
+			wantCode: apperror.CodeInvalidLongURL,
+		},
+		{
 			name:     "abuse blocklisted domain",
 			raw:      "https://phishing.test/login",
 			wantCode: apperror.CodeFailedAbuseCheck,

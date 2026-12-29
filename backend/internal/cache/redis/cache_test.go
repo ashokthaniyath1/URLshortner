@@ -49,7 +49,36 @@ func TestRedisCacheLifecycleAndGracefulFallback(t *testing.T) {
 		t.Fatalf("expected NEG_HIT, got entry=%v status=%s", entry, status)
 	}
 
-	// 5. Simulate Redis outage -> graceful non-panicking MISS + error metric
+	// 5. Expired entry is cached briefly so repeated hits do not penetrate to PostgreSQL
+	past := time.Now().Add(-time.Minute)
+	c.Set(ctx, "expired1", &cache.CachedLink{
+		ID:             "lnk_exp",
+		DestinationURL: "https://example.com/old",
+		IsActive:       true,
+		ExpiresAt:      &past,
+	})
+	expEntry, expStatus := c.Get(ctx, "expired1")
+	if expStatus != cache.StatusHit || expEntry == nil || expEntry.ID != "lnk_exp" {
+		t.Fatalf("expected HIT for cached expired link, got entry=%+v status=%s", expEntry, expStatus)
+	}
+	c.Invalidate(ctx, "expired1")
+	if _, status := c.Get(ctx, "expired1"); status != cache.StatusMiss {
+		t.Fatalf("expected MISS after invalidating expired link, got %s", status)
+	}
+
+	// 6. Corrupted JSON payload degrades gracefully to MISS and increments error metric
+	if err := mr.Set("link:slug:corrupt", "{not-valid-json"); err != nil {
+		t.Fatalf("seed corrupt cache key: %v", err)
+	}
+	beforeErrs := metrics.CacheErrorsTotal.Load()
+	if entry, status := c.Get(ctx, "corrupt"); entry != nil || status != cache.StatusMiss {
+		t.Fatalf("expected graceful MISS for corrupted payload, got entry=%v status=%s", entry, status)
+	}
+	if metrics.CacheErrorsTotal.Load() <= beforeErrs {
+		t.Fatal("expected CacheErrorsTotal to increment on corrupt JSON payload")
+	}
+
+	// 7. Simulate Redis outage -> graceful non-panicking MISS + error metric
 	mr.Close()
 	if entry, status := c.Get(ctx, "launch27"); entry != nil || status != cache.StatusMiss {
 		t.Fatalf("expected graceful MISS during outage, got entry=%v status=%s", entry, status)

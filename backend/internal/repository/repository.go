@@ -10,6 +10,7 @@ import (
 // LinkRepository abstracts permanent short-link storage (PostgreSQL in staging/production).
 type LinkRepository interface {
 	Create(ctx context.Context, link *domain.Link) error
+	CreateWithQuota(ctx context.Context, link *domain.Link, quota *domain.LinkQuotaCharge, tagNames []string) ([]string, error)
 	GetByID(ctx context.Context, id string) (*domain.Link, error)
 	GetByShortCode(ctx context.Context, shortCode string) (*domain.Link, error)
 	GetByHostAndShortCode(ctx context.Context, domainHost, shortCode string) (*domain.Link, error)
@@ -34,6 +35,7 @@ type AuthRepository interface {
 
 	CreateSession(ctx context.Context, session *domain.Session) error
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*domain.Session, error)
+	RotateSession(ctx context.Context, currentTokenHash string, nextSession *domain.Session, now time.Time) (*domain.User, error)
 	RevokeSession(ctx context.Context, sessionID string, revokedAt time.Time) error
 	RevokeAllUserSessions(ctx context.Context, userID string, revokedAt time.Time) error
 
@@ -52,6 +54,7 @@ type TenancyRepository interface {
 	CreateWorkspace(ctx context.Context, ws *domain.Workspace, userID string) error
 
 	GetEntitlementsAndUsage(ctx context.Context, orgID, periodYM string) (domain.PlanEntitlements, domain.UsageCounter, error)
+	ConsumeQuota(ctx context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error
 	IncrementUsage(ctx context.Context, orgID, periodYM string, linksDelta, customSlugDelta, qrDelta int) error
 
 	CreateCustomDomain(ctx context.Context, d *domain.CustomDomain) error
@@ -86,6 +89,7 @@ type PagesCampaignsRepository interface {
 	GetPageByID(ctx context.Context, id string) (*domain.LandingPage, error)
 	GetPublishedPageBySlug(ctx context.Context, slug string) (*domain.LandingPage, error)
 	IncrementPageViews(ctx context.Context, pageID string) error
+	FlushPageViewsBatch(ctx context.Context, deltas map[string]int64) error
 	ListPagesByWorkspace(ctx context.Context, workspaceID string) ([]domain.LandingPage, error)
 	UpdatePage(ctx context.Context, page *domain.LandingPage) error
 	DeletePage(ctx context.Context, workspaceID, pageID string) error

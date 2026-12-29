@@ -271,3 +271,59 @@ func TestEndToEndLinkAndRedirectLifecycle(t *testing.T) {
 		t.Fatalf("unexpected /metrics output: %d %s", metricsRec.Code, metricsRec.Body.String())
 	}
 }
+
+func TestListLinksKeysetCursorPagination(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	authRes, _ := registerUser(t, srv, "cursor@example.com", "StrongPass!2026")
+	token := authRes.AccessToken
+
+	for i := 0; i < 5; i++ {
+		rec := doJSONAuth(t, srv, http.MethodPost, "/api/v1/links", map[string]any{
+			"destination_url": "https://example.com/item",
+			"title":           "Link",
+		}, token, nil)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create link %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	seen := make(map[string]struct{})
+	cursor := ""
+	pages := 0
+	for {
+		path := "/api/v1/links?limit=2"
+		if cursor != "" {
+			path += "&cursor=" + cursor
+		}
+		rec := doJSONAuth(t, srv, http.MethodGet, path, nil, token, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d failed: %d %s", pages, rec.Code, rec.Body.String())
+		}
+		var page domain.LinkListResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("unmarshal page %d: %v", pages, err)
+		}
+		if page.Total != 5 {
+			t.Fatalf("expected total=5, got %d", page.Total)
+		}
+		for _, item := range page.Items {
+			if _, dup := seen[item.ID]; dup {
+				t.Fatalf("duplicate link ID %s returned across cursor pages", item.ID)
+			}
+			seen[item.ID] = struct{}{}
+		}
+		pages++
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+		if pages > 5 {
+			t.Fatal("cursor pagination did not terminate")
+		}
+	}
+
+	if len(seen) != 5 || pages != 3 {
+		t.Fatalf("expected 5 unique links across 3 pages, got %d links across %d pages", len(seen), pages)
+	}
+}

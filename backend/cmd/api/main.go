@@ -18,6 +18,7 @@ import (
 	"github.com/ashok/make-the-link-little/backend/internal/cache"
 	rediscache "github.com/ashok/make-the-link-little/backend/internal/cache/redis"
 	"github.com/ashok/make-the-link-little/backend/internal/config"
+	"github.com/ashok/make-the-link-little/backend/internal/domain"
 	"github.com/ashok/make-the-link-little/backend/internal/handler"
 	"github.com/ashok/make-the-link-little/backend/internal/observability"
 	"github.com/ashok/make-the-link-little/backend/internal/repository"
@@ -53,7 +54,15 @@ func main() {
 	)
 
 	if cfg.StorageDriver == "postgres" {
-		pgPool, err = pgxpool.New(ctx, cfg.DatabaseURL)
+		pgPool, err = pgrepo.NewPool(ctx, cfg.DatabaseURL, pgrepo.PoolOptions{
+			MaxConns:          cfg.DBMaxConns,
+			MinConns:          cfg.DBMinConns,
+			MaxConnLifetime:   cfg.DBMaxConnLifetime,
+			MaxConnIdleTime:   cfg.DBMaxConnIdleTime,
+			HealthCheckPeriod: cfg.DBHealthCheckPeriod,
+			StatementTimeout:  cfg.DBStatementTimeout,
+			ConnectTimeout:    cfg.DBConnectTimeout,
+		})
 		if err != nil {
 			logger.Error("failed to initialize postgres pool", "error", err)
 			os.Exit(1)
@@ -86,6 +95,16 @@ func main() {
 		tenancyRepo = repo
 		qrRepo = repo
 		pcRepo = repo
+		metrics.SetDBPoolStatsProvider(func() observability.DBPoolStats {
+			st := pgPool.Stat()
+			return observability.DBPoolStats{
+				AcquiredConns:     st.AcquiredConns(),
+				IdleConns:         st.IdleConns(),
+				TotalConns:        st.TotalConns(),
+				MaxConns:          st.MaxConns(),
+				EmptyAcquireCount: st.EmptyAcquireCount(),
+			}
+		})
 	} else {
 		logger.Warn("running with in-memory storage driver (development preview only)")
 		repo := memory.New(cfg.BaseShortURL)
@@ -143,20 +162,52 @@ func main() {
 	}
 	svc := service.NewLinkService(linkRepo, analyticsRepo, linkCache, val, metrics).
 		WithAnonymousPolicy(botVerifier, cfg.AnonLinkMaxTTL).
-		WithTenancy(tenancyRepo)
+		WithTenancy(tenancyRepo).
+		WithDefaultHosts(cfg.DefaultRedirectHosts())
 
-	tenancySvc := service.NewTenancyService(tenancyRepo, cfg.CustomDomainEdgeTarget)
+	tenancySvc := service.NewTenancyService(tenancyRepo, cfg.CustomDomainEdgeTarget).
+		WithValidator(val).
+		WithDomainInvalidator(svc.InvalidateCustomDomain)
 	tenancyHandler := handler.NewTenancyHandler(tenancySvc)
 
 	qrSvc := service.NewQRService(qrRepo, tenancyRepo, svc)
 	qrHandler := handler.NewQRHandler(qrSvc)
 
 	pcSvc := service.NewPagesCampaignsService(pcRepo, tenancyRepo, svc)
+	pcSvc.StartViewFlusher(time.Second)
 	pcHandler := handler.NewPagesCampaignsHandler(pcSvc)
 
 	jwtMgr := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTAccessTTL)
 	authSvc := service.NewAuthService(authRepo, jwtMgr, cfg.RefreshTokenTTL)
 	authHandler := handler.NewAuthHandler(authSvc, cfg.CookieSecure)
+
+	var internalPrincipal *domain.AuthPrincipal
+	if cfg.InternalAuthEnabled {
+		initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
+		internalUser, err := authSvc.EnsureInternalUser(initCtx, cfg.InternalUserEmail)
+		if err != nil {
+			initCancel()
+			logger.Error("failed to provision internal auth user", "email", cfg.InternalUserEmail, "error", err)
+			os.Exit(1)
+		}
+		internalWS, err := tenancySvc.EnsureInternalWorkspace(initCtx, internalUser.ID)
+		initCancel()
+		if err != nil {
+			logger.Error("failed to provision internal workspace", "user_id", internalUser.ID, "error", err)
+			os.Exit(1)
+		}
+		internalPrincipal = &domain.AuthPrincipal{
+			UserID: internalUser.ID,
+			Email:  internalUser.Email,
+			Role:   internalUser.Role,
+			Method: "jwt",
+		}
+		logger.Warn("internal workspace auth mode enabled: unauthenticated API requests use the default internal workspace",
+			"email", internalUser.Email,
+			"user_id", internalUser.ID,
+			"workspace_id", internalWS.Workspace.ID,
+		)
+	}
 
 	h := handler.New(svc, tracker, linkRepo, linkCache, metrics, redisEnabled)
 
@@ -166,14 +217,20 @@ func main() {
 		RateLimitWriteRPM:     cfg.RateLimitWriteRPM,
 		RateLimitAnonWriteRPM: cfg.RateLimitAnonWriteRPM,
 		RateLimitReadRPM:      cfg.RateLimitReadRPM,
+		RedisClient:           redisClient,
+		RedisOpTimeout:        cfg.RedisOpTimeout,
 		Authenticator:         authSvc,
+		InternalPrincipal:     internalPrincipal,
 		AuthHandler:           authHandler,
 		TenancyHandler:        tenancyHandler,
 		QRHandler:             qrHandler,
 		PagesCampaignsHandler: pcHandler,
 		Logger:                logger,
 		Metrics:               metrics,
-		ReleaseMode:           cfg.AppEnv == "production" || cfg.AppEnv == "staging",
+		IPHashSalt:            cfg.IPHashSalt,
+		MetricsToken:          cfg.MetricsToken,
+		MetricsFailClosed:     cfg.IsProdLike(),
+		ReleaseMode:           cfg.IsProdLike(),
 	})
 	if err != nil {
 		logger.Error("failed to initialize router", "error", err)
@@ -220,10 +277,16 @@ func main() {
 		logger.Error("http shutdown error", "error", err)
 	}
 
-	analyticsShutdownCtx, analyticsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	analyticsShutdownCtx, analyticsCancel := context.WithTimeout(context.Background(), cfg.AnalyticsShutdownTimeout)
 	defer analyticsCancel()
 	if err := tracker.Shutdown(analyticsShutdownCtx); err != nil {
-		logger.Error("analytics shutdown drain timeout", "error", err)
+		logger.Error("analytics shutdown drain incomplete", "error", err)
+	}
+	if err := pcSvc.Shutdown(analyticsShutdownCtx); err != nil {
+		logger.Error("page view flusher shutdown drain timeout", "error", err)
+	}
+	if err := authSvc.Close(analyticsShutdownCtx); err != nil {
+		logger.Error("auth async touch drain timeout", "error", err)
 	}
 	logger.Info("shutdown complete")
 }

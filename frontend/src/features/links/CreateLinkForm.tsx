@@ -128,7 +128,7 @@ export function CreateLinkForm({ isAuthenticated, onCreated, onViewDetails }: Cr
             ? expiresIn === 'never'
               ? 'Permanent link'
               : `Expires in ${expiresIn}`
-            : '90-day expiry · anonymous'}
+            : '90-day expiry'}
         </span>
       </div>
 
@@ -237,9 +237,7 @@ export function CreateLinkForm({ isAuthenticated, onCreated, onViewDetails }: Cr
             </button>
 
             <span className="text-xs text-[#858585]">
-              {isAuthenticated
-                ? 'UTM parameters & custom titles'
-                : 'Sign in for permanent links & analytics'}
+              UTM parameters &amp; custom titles
             </span>
           </div>
 

@@ -3,6 +3,9 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ashok/make-the-link-little/backend/internal/apperror"
@@ -175,5 +178,196 @@ func TestMonthlyCustomBackhalfQuotaEnforcement(t *testing.T) {
 	appErr := apperror.As(err)
 	if appErr == nil || appErr.Code != apperror.CodeQuotaExceeded || appErr.HTTPStatus != 402 {
 		t.Fatalf("expected 402 QUOTA_EXCEEDED on 4th custom alias, got %v", err)
+	}
+}
+
+func TestConcurrentCustomSlugQuotaNoBypassAndDuplicateRefund(t *testing.T) {
+	t.Run("atomic quota prevents concurrent custom back-half bypass", func(t *testing.T) {
+		ctx := context.Background()
+		repo := memory.New("http://localhost:8080")
+		tenancySvc := service.NewTenancyService(repo, "edge.little.link")
+		val := validator.New([]string{"localhost", "ltl.sh"}, nil)
+		linkSvc := service.NewLinkService(repo, repo, cache.NoopCache{}, val, observability.NewMetrics()).
+			WithTenancy(repo)
+
+		userID := "user-quota-race"
+		wsList, err := tenancySvc.ListWorkspaces(ctx, userID, "race@example.com")
+		if err != nil {
+			t.Fatalf("ListWorkspaces: %v", err)
+		}
+		wsID := wsList[0].Workspace.ID
+
+		const workers = 15
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var createdCount atomic.Int64
+		var quotaErrCount atomic.Int64
+
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			slug := fmt.Sprintf("conc-%02d", i)
+			go func(s string) {
+				defer wg.Done()
+				<-start
+				_, cErr := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+					DestinationURL: "https://example.com/" + s,
+					WorkspaceID:    wsID,
+					CustomSlug:     s,
+					OwnerID:        &userID,
+				}, "127.0.0.1")
+				if cErr == nil {
+					createdCount.Add(1)
+					return
+				}
+				if appErr := apperror.As(cErr); appErr != nil && appErr.Code == apperror.CodeQuotaExceeded {
+					quotaErrCount.Add(1)
+					return
+				}
+				t.Errorf("unexpected error for %s: %v", s, cErr)
+			}(slug)
+		}
+
+		close(start)
+		wg.Wait()
+
+		if got := createdCount.Load(); got != 3 {
+			t.Fatalf("expected exactly 3 custom links created under free quota, got %d", got)
+		}
+		if got := quotaErrCount.Load(); got != workers-3 {
+			t.Fatalf("expected %d QUOTA_EXCEEDED responses, got %d", workers-3, got)
+		}
+	})
+
+	t.Run("duplicate slug conflict refunds reserved quota", func(t *testing.T) {
+		ctx := context.Background()
+		repo := memory.New("http://localhost:8080")
+		tenancySvc := service.NewTenancyService(repo, "edge.little.link")
+		val := validator.New([]string{"localhost", "ltl.sh"}, nil)
+		linkSvc := service.NewLinkService(repo, repo, cache.NoopCache{}, val, observability.NewMetrics()).
+			WithTenancy(repo)
+
+		userID := "user-quota-refund"
+		wsList, err := tenancySvc.ListWorkspaces(ctx, userID, "refund@example.com")
+		if err != nil {
+			t.Fatalf("ListWorkspaces: %v", err)
+		}
+		wsID := wsList[0].Workspace.ID
+
+		// Create first custom slug
+		if _, err := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+			DestinationURL: "https://example.com/1",
+			WorkspaceID:    wsID,
+			CustomSlug:     "dup-slug",
+			OwnerID:        &userID,
+		}, "127.0.0.1"); err != nil {
+			t.Fatalf("first create: %v", err)
+		}
+
+		// Duplicate slug conflicts (409) several times — must NOT burn quota!
+		for i := 0; i < 4; i++ {
+			_, err := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+				DestinationURL: "https://example.com/dup",
+				WorkspaceID:    wsID,
+				CustomSlug:     "dup-slug",
+				OwnerID:        &userID,
+			}, "127.0.0.1")
+			if appErr := apperror.As(err); appErr == nil || appErr.Code != apperror.CodeKeywordAlreadyExists {
+				t.Fatalf("expected KEYWORD_ALREADY_EXISTS on attempt %d, got %v", i+1, err)
+			}
+		}
+
+		// Remaining 2 unique custom slugs under Free plan (limit 3) must still succeed!
+		for _, slug := range []string{"unique-2", "unique-3"} {
+			if _, err := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+				DestinationURL: "https://example.com/" + slug,
+				WorkspaceID:    wsID,
+				CustomSlug:     slug,
+				OwnerID:        &userID,
+			}, "127.0.0.1"); err != nil {
+				t.Fatalf("expected %s to succeed after refunded conflicts, got %v", slug, err)
+			}
+		}
+	})
+}
+
+func TestCustomDomainRejectsShortDomainsAndInvalidRedirects(t *testing.T) {
+	ctx := context.Background()
+	repo := memory.New("http://localhost:8080")
+	val := validator.New([]string{"ltl.sh", "relay.link"}, []string{"phishing.test"})
+	tenancySvc := service.NewTenancyService(repo, "edge.relay.link").WithValidator(val)
+
+	userID := "user-dom-val"
+	wsList, err := tenancySvc.ListWorkspaces(ctx, userID, "dom@example.com")
+	if err != nil {
+		t.Fatalf("ListWorkspaces: %v", err)
+	}
+	wsID := wsList[0].Workspace.ID
+
+	for _, badHost := range []string{"ltl.sh", "sub.ltl.sh", "edge.relay.link", "phishing.test"} {
+		_, err := tenancySvc.AddCustomDomain(ctx, userID, wsID, domain.CreateCustomDomainInput{
+			Hostname: badHost,
+		})
+		if appErr := apperror.As(err); appErr == nil || appErr.Code != apperror.CodeInvalidDomain {
+			t.Fatalf("expected INVALID_DOMAIN for %q, got %v", badHost, err)
+		}
+	}
+
+	if _, err := tenancySvc.AddCustomDomain(ctx, userID, wsID, domain.CreateCustomDomainInput{
+		Hostname:        "go.cleanbrand.example",
+		RootRedirectURL: "javascript:alert(1)",
+	}); err == nil {
+		t.Fatal("expected error for javascript: root_redirect_url")
+	}
+
+	if _, err := tenancySvc.AddCustomDomain(ctx, userID, wsID, domain.CreateCustomDomainInput{
+		Hostname:            "go.cleanbrand.example",
+		NotFoundRedirectURL: "http://127.0.0.1/internal",
+	}); apperror.As(err).Code != apperror.CodeSSRFBlockedHost {
+		t.Fatalf("expected SSRF_BLOCKED_HOST for internal not_found_redirect_url, got %v", err)
+	}
+}
+
+func TestTenantIsolationWorkspaceListingAndOwnsLinkFailClosed(t *testing.T) {
+	ctx := context.Background()
+	repo := memory.New("http://localhost:8080")
+	val := validator.New([]string{"ltl.sh"}, nil)
+	tenancySvc := service.NewTenancyService(repo, "edge.relay.link").WithValidator(val)
+	linkSvc := service.NewLinkService(repo, repo, cache.NoopCache{}, val, observability.NewMetrics()).
+		WithTenancy(repo)
+
+	aliceID := "user-alice"
+	bobID := "user-bob"
+	aliceWS, err := tenancySvc.ListWorkspaces(ctx, aliceID, "alice@example.com")
+	if err != nil {
+		t.Fatalf("alice workspace: %v", err)
+	}
+	if _, err := tenancySvc.ListWorkspaces(ctx, bobID, "bob@example.com"); err != nil {
+		t.Fatalf("bob workspace: %v", err)
+	}
+
+	aliceLink, err := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+		DestinationURL: "https://example.com/alice-secret",
+		WorkspaceID:    aliceWS[0].Workspace.ID,
+		OwnerID:        &aliceID,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("create alice link: %v", err)
+	}
+
+	// Bob passing Alice's workspace_id to ListLinks must fail with 404 WORKSPACE_NOT_FOUND
+	aliceWSID := aliceWS[0].Workspace.ID
+	if _, err := linkSvc.ListLinks(ctx, domain.LinkListFilter{
+		OwnerID:     &bobID,
+		WorkspaceID: &aliceWSID,
+	}); apperror.As(err).Code != apperror.CodeWorkspaceNotFound {
+		t.Fatalf("expected WORKSPACE_NOT_FOUND when Bob queries Alice workspace, got %v", err)
+	}
+
+	// Empty ownerID MUST NOT access an owned link (ownsLink fails closed)
+	if _, err := linkSvc.GetLink(ctx, "", aliceLink.ID); apperror.As(err).Code != apperror.CodeLinkNotFound {
+		t.Fatalf("expected LINK_NOT_FOUND for empty ownerID accessing owned link, got %v", err)
+	}
+	if err := linkSvc.DeleteLink(ctx, "", aliceLink.ID); apperror.As(err).Code != apperror.CodeLinkNotFound {
+		t.Fatalf("expected LINK_NOT_FOUND for empty ownerID deleting owned link, got %v", err)
 	}
 }

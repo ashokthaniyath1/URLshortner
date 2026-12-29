@@ -2,7 +2,10 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/ashok/make-the-link-little/backend/internal/analytics"
+	"github.com/ashok/make-the-link-little/backend/internal/apperror"
 	rediscache "github.com/ashok/make-the-link-little/backend/internal/cache/redis"
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
 	"github.com/ashok/make-the-link-little/backend/internal/observability"
@@ -87,5 +91,100 @@ func TestPostgresAndRedisIntegration(t *testing.T) {
 	}
 	if stats.TotalClicks != 1 || stats.UniqueVisitors != 1 {
 		t.Fatalf("expected 1 click / 1 unique, got %+v", stats)
+	}
+}
+
+func TestPostgresTransactionalQuotaAtomicityAndConcurrency(t *testing.T) {
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping live PostgreSQL quota transaction test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := migrations.ApplyUp(ctx, pool); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+
+	repo := pgrepo.New(pool, "http://localhost:8080")
+	val := validator.New([]string{"ltl.sh"}, nil)
+	tenancySvc := service.NewTenancyService(repo, "edge.relay.link").WithValidator(val)
+	linkSvc := service.NewLinkService(repo, repo, nil, val, observability.NewMetrics()).WithTenancy(repo)
+
+	userID := uuid.NewString()
+	email := "quota-it-" + userID[:8] + "@example.com"
+	now := time.Now().UTC()
+	if err := repo.CreateUser(ctx, &domain.User{
+		ID: userID, Email: email, PasswordHash: "test-hash", Role: "user", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	ws, err := tenancySvc.EnsurePersonalWorkspace(ctx, userID, email)
+	if err != nil {
+		t.Fatalf("EnsurePersonalWorkspace: %v", err)
+	}
+	orgID := ws.Organization.ID
+	wsID := ws.Workspace.ID
+	periodYM := now.Format("2006-01")
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE subscriptions
+		SET monthly_links_limit = 4, monthly_custom_backhalves_limit = 2
+		WHERE org_id = $1`, orgID); err != nil {
+		t.Fatalf("tighten subscription limits: %v", err)
+	}
+
+	// Concurrent creation against real PostgreSQL row locks.
+	const workers = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okCount atomic.Int64
+	var quotaCount atomic.Int64
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			_, cErr := linkSvc.CreateLink(ctx, domain.CreateLinkInput{
+				DestinationURL: fmt.Sprintf("https://example.com/pg-race-%d", i),
+				WorkspaceID:    wsID,
+				OwnerID:        &userID,
+			}, "127.0.0.1")
+			if cErr == nil {
+				okCount.Add(1)
+				return
+			}
+			if appErr := apperror.As(cErr); appErr != nil && appErr.Code == apperror.CodeQuotaExceeded {
+				quotaCount.Add(1)
+				return
+			}
+			t.Errorf("unexpected error: %v", cErr)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != 4 || quotaCount.Load() != workers-4 {
+		t.Fatalf("expected 4 ok and %d quota errors, got ok=%d quota=%d", workers-4, okCount.Load(), quotaCount.Load())
+	}
+	_, usage, err := repo.GetEntitlementsAndUsage(ctx, orgID, periodYM)
+	if err != nil || usage.LinksCreated != 4 {
+		t.Fatalf("expected usage.LinksCreated=4, got %+v err=%v", usage, err)
+	}
+
+	// Missing subscription must fail closed with SUBSCRIPTION_NOT_FOUND.
+	if _, err := pool.Exec(ctx, `DELETE FROM subscriptions WHERE org_id = $1`, orgID); err != nil {
+		t.Fatalf("delete subscription: %v", err)
+	}
+	if _, _, err := repo.GetEntitlementsAndUsage(ctx, orgID, periodYM); apperror.As(err).Code != apperror.CodeSubscriptionNotFound {
+		t.Fatalf("expected SUBSCRIPTION_NOT_FOUND after deleting subscription, got %v", err)
 	}
 }

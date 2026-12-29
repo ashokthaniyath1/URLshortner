@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ashok/make-the-link-little/backend/internal/apperror"
+)
 
 // Plan tiers aligned with Bitly parity blueprint.
 const (
@@ -55,6 +61,13 @@ type Workspace struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// Subscription lifecycle states.
+const (
+	SubscriptionStatusActive   = "active"
+	SubscriptionStatusTrialing = "trialing"
+	SubscriptionStatusMissing  = "missing"
+)
+
 // PlanEntitlements defines numeric monthly limits for an organization.
 type PlanEntitlements struct {
 	PlanTier                     string `json:"plan_tier"`
@@ -64,6 +77,55 @@ type PlanEntitlements struct {
 	MonthlyQRCodesLimit          int    `json:"monthly_qr_codes_limit"`
 	MaxCustomDomains             int    `json:"max_custom_domains"`
 	AnalyticsRetentionDays       int    `json:"analytics_retention_days"`
+}
+
+// LinkQuotaCharge describes the monthly usage charge applied atomically with link creation.
+type LinkQuotaCharge struct {
+	OrgID           string
+	PeriodYM        string
+	LinksDelta      int
+	CustomSlugDelta int
+}
+
+// IsActiveStatus reports whether the subscription status permits quota-gated resource creation.
+func (e PlanEntitlements) IsActiveStatus() bool {
+	switch strings.ToLower(strings.TrimSpace(e.Status)) {
+	case SubscriptionStatusActive, SubscriptionStatusTrialing:
+		return true
+	default:
+		return false
+	}
+}
+
+// CheckQuota validates subscription status, entitlement integrity, and numeric monthly limits
+// in fail-closed fashion. Zero limits deny consumption (never treated as unlimited); negative
+// limits fail closed as corrupted entitlement data.
+func (e PlanEntitlements) CheckQuota(u UsageCounter, linksDelta, customSlugDelta, qrDelta int) error {
+	if linksDelta < 0 || customSlugDelta < 0 || qrDelta < 0 {
+		return apperror.Internal(fmt.Errorf("invalid negative quota delta: links=%d custom=%d qr=%d", linksDelta, customSlugDelta, qrDelta))
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Status), SubscriptionStatusMissing) {
+		return apperror.PaymentRequired(apperror.CodeSubscriptionNotFound, "Organization subscription record was not found.")
+	}
+	if !e.IsActiveStatus() {
+		return apperror.PaymentRequired(apperror.CodeSubscriptionInactive, "Organization subscription is not active.")
+	}
+	if e.MonthlyLinksLimit < 0 || e.MonthlyCustomBackhalvesLimit < 0 || e.MonthlyQRCodesLimit < 0 {
+		return apperror.Internal(fmt.Errorf(
+			"corrupted negative entitlement limits: links=%d custom=%d qr=%d",
+			e.MonthlyLinksLimit, e.MonthlyCustomBackhalvesLimit, e.MonthlyQRCodesLimit,
+		))
+	}
+	if linksDelta > 0 && u.LinksCreated+linksDelta > e.MonthlyLinksLimit {
+		return apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Monthly link creation limit reached for your plan.")
+	}
+	if customSlugDelta > 0 && u.CustomBackhalvesUsed+customSlugDelta > e.MonthlyCustomBackhalvesLimit {
+		return apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Monthly custom back-half limit reached for your plan.")
+	}
+	if qrDelta > 0 && u.QRCodesCreated+qrDelta > e.MonthlyQRCodesLimit {
+		return apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Monthly QR code limit reached for your plan.")
+	}
+	return nil
 }
 
 // UsageCounter tracks monthly resource consumption for an organization.
@@ -145,5 +207,18 @@ func DefaultFreeEntitlements() PlanEntitlements {
 		MonthlyQRCodesLimit:          2,
 		MaxCustomDomains:             1,
 		AnalyticsRetentionDays:       30,
+	}
+}
+
+// DefaultInternalEntitlements returns high operational limits for opt-in internal-tool workspaces.
+func DefaultInternalEntitlements() PlanEntitlements {
+	return PlanEntitlements{
+		PlanTier:                     PlanEnterprise,
+		Status:                       "active",
+		MonthlyLinksLimit:            1000000,
+		MonthlyCustomBackhalvesLimit: 100000,
+		MonthlyQRCodesLimit:          100000,
+		MaxCustomDomains:             100,
+		AnalyticsRetentionDays:       365,
 	}
 }

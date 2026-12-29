@@ -47,6 +47,9 @@ func (m *JWTManager) TTL() time.Duration { return m.ttl }
 
 // Sign creates a compact HS256 JWT string for the given user identity.
 func (m *JWTManager) Sign(userID, email, role string, now time.Time) (string, error) {
+	if len(m.secret) == 0 {
+		return "", errors.New("jwt signing secret is empty")
+	}
 	headerBytes := []byte(`{"alg":"HS256","typ":"JWT"}`)
 	claims := JWTClaims{
 		Issuer:    jwtIssuer,
@@ -72,6 +75,9 @@ func (m *JWTManager) Sign(userID, email, role string, now time.Time) (string, er
 
 // Verify validates signature, algorithm, issuer, and expiration of a compact HS256 JWT.
 func (m *JWTManager) Verify(token string, now time.Time) (*JWTClaims, error) {
+	if len(m.secret) == 0 {
+		return nil, errors.New("jwt signing secret is empty")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("malformed jwt")

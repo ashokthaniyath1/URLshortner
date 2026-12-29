@@ -81,6 +81,84 @@ func (r *Repository) GetSessionByTokenHash(ctx context.Context, tokenHash string
 	return &s, nil
 }
 
+func (r *Repository) RotateSession(ctx context.Context, currentTokenHash string, nextSession *domain.Session, now time.Time) (*domain.User, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("begin rotate session tx: %w", err))
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		sessionID string
+		userID    string
+		expiresAt time.Time
+		revokedAt *time.Time
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT id, user_id, expires_at, revoked_at
+		FROM sessions
+		WHERE refresh_token_hash = $1
+		FOR UPDATE`, currentTokenHash).Scan(&sessionID, &userID, &expiresAt, &revokedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token is invalid or expired.")
+		}
+		return nil, apperror.Internal(fmt.Errorf("lock session for rotation: %w", err))
+	}
+
+	if revokedAt != nil {
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL`, userID, now); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("revoke all user sessions on replay: %w", err))
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("commit replay revocation: %w", err))
+		}
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token reuse detected. All sessions have been revoked; please sign in again.")
+	}
+
+	if !now.Before(expiresAt) {
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, sessionID, now); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("revoke expired session: %w", err))
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("commit expired session revocation: %w", err))
+		}
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token has expired.")
+	}
+
+	tag, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, sessionID, now)
+	if err != nil {
+		return nil, apperror.Internal(fmt.Errorf("revoke rotated session: %w", err))
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, apperror.Unauthorized(apperror.CodeInvalidRefreshToken, "Refresh token reuse detected. All sessions have been revoked; please sign in again.")
+	}
+
+	nextSession.UserID = userID
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at, revoked_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		nextSession.ID, nextSession.UserID, nextSession.RefreshTokenHash, nextSession.ExpiresAt, nextSession.RevokedAt, nextSession.CreatedAt,
+	); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("insert rotated session: %w", err))
+	}
+
+	var u domain.User
+	err = tx.QueryRow(ctx, `SELECT id, email, password_hash, role, created_at, updated_at FROM users WHERE id = $1`, userID).
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Role, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, apperror.Unauthorized(apperror.CodeUnauthorized, "User account not found.")
+		}
+		return nil, apperror.Internal(fmt.Errorf("query user during session rotation: %w", err))
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("commit rotate session tx: %w", err))
+	}
+	return &u, nil
+}
+
 func (r *Repository) RevokeSession(ctx context.Context, sessionID string, revokedAt time.Time) error {
 	_, err := r.pool.Exec(ctx, `UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, sessionID, revokedAt)
 	if err != nil {

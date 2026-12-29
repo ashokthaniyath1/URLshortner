@@ -78,10 +78,15 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 // Logout handles POST /api/v1/auth/logout.
 func (h *AuthHandler) Logout(c *gin.Context) {
+	var logoutErr error
 	if rawRefresh, err := c.Cookie(RefreshCookieName); err == nil {
-		_ = h.authSvc.Logout(c.Request.Context(), rawRefresh)
+		logoutErr = h.authSvc.Logout(c.Request.Context(), rawRefresh)
 	}
 	h.clearRefreshCookie(c)
+	if logoutErr != nil {
+		middleware.WriteError(c, logoutErr)
+		return
+	}
 	c.Status(http.StatusNoContent)
 }
 

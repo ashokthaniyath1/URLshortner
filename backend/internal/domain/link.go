@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // UTMParams holds optional campaign tracking parameters merged into destination URLs.
 type UTMParams struct {
@@ -82,14 +85,38 @@ type LinkListFilter struct {
 	HasUTM          *bool
 	Limit           int
 	Offset          int
+	Cursor          string // optional keyset pagination cursor (RFC3339Nano|id)
 }
 
 // LinkListResult represents a paginated response of links.
 type LinkListResult struct {
-	Items  []Link `json:"items"`
-	Total  int    `json:"total"`
-	Limit  int    `json:"limit"`
-	Offset int    `json:"offset"`
+	Items      []Link `json:"items"`
+	Total      int    `json:"total"`
+	Limit      int    `json:"limit"`
+	Offset     int    `json:"offset"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// EncodeLinkCursor builds a keyset pagination cursor from a link's (created_at, id).
+func EncodeLinkCursor(createdAt time.Time, id string) string {
+	return createdAt.UTC().Format(time.RFC3339Nano) + "|" + id
+}
+
+// DecodeLinkCursor parses a keyset pagination cursor into (created_at, id).
+func DecodeLinkCursor(raw string) (time.Time, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, "", false
+	}
+	parts := strings.SplitN(trimmed, "|", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return time.Time{}, "", false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, parts[0])
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	return ts.UTC(), parts[1], true
 }
 
 // ClickEvent captures one privacy-safe redirect telemetry event.

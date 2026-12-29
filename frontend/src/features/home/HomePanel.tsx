@@ -9,7 +9,7 @@ interface HomePanelProps {
   isAuthenticated?: boolean;
   onLinkCreated: (link: Link) => void;
   onQRCreated: () => void;
-  onNavigate: (section: 'links' | 'qr' | 'analytics' | 'domains' | 'integrations' | 'settings') => void;
+  onNavigate: (section: 'links' | 'qr' | 'analytics' | 'domains' | 'settings') => void;
   onEditLink: (link: Link) => void;
 }
 
@@ -88,18 +88,6 @@ export function HomePanel({
             </span>
           </div>
         )}
-      </div>
-
-      {/* Connect your tools bar */}
-      <div className="flex justify-center">
-        <button
-          type="button"
-          onClick={() => onNavigate('integrations')}
-          className="editorial-btn-secondary h-10 px-6 text-xs font-medium inline-flex items-center gap-2"
-        >
-          <span>Connect your tools</span>
-          <span aria-hidden="true">→</span>
-        </button>
       </div>
 
       {/* 2-Column Command Summary Cards */}

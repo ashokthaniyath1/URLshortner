@@ -24,9 +24,10 @@ func (r *Repository) CreateQRCode(ctx context.Context, qr *domain.QRCode) error 
 		return apperror.Internal(fmt.Errorf("insert qr code: %w", err))
 	}
 	hydrated, err := r.GetQRCodeByID(ctx, qr.ID)
-	if err == nil {
-		*qr = *hydrated
+	if err != nil {
+		return err
 	}
+	*qr = *hydrated
 	return nil
 }
 
@@ -34,7 +35,7 @@ func (r *Repository) GetQRCodeByID(ctx context.Context, id string) (*domain.QRCo
 	const q = `
 		SELECT q.id, q.workspace_id, q.link_id, l.short_code, l.domain_host, l.destination_url,
 		       q.title, q.fg_color, q.bg_color, q.module_style, q.is_archived,
-		       COALESCE((SELECT COUNT(*) FROM click_events ce WHERE ce.link_id = q.link_id AND ce.channel = 'qr_scan'), 0),
+		       l.qr_scan_count,
 		       q.created_at, q.updated_at
 		FROM qr_codes q
 		JOIN links l ON l.id = q.link_id
@@ -64,7 +65,7 @@ func (r *Repository) ListQRCodesByWorkspace(ctx context.Context, workspaceID str
 	const q = `
 		SELECT q.id, q.workspace_id, q.link_id, l.short_code, l.domain_host, l.destination_url,
 		       q.title, q.fg_color, q.bg_color, q.module_style, q.is_archived,
-		       COALESCE((SELECT COUNT(*) FROM click_events ce WHERE ce.link_id = q.link_id AND ce.channel = 'qr_scan'), 0),
+		       l.qr_scan_count,
 		       q.created_at, q.updated_at
 		FROM qr_codes q
 		JOIN links l ON l.id = q.link_id
@@ -90,6 +91,9 @@ func (r *Repository) ListQRCodesByWorkspace(ctx context.Context, workspaceID str
 		qr.ShortURL = r.formatShortURL(domainHost, qr.ShortCode)
 		out = append(out, qr)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate qr codes: %w", err))
+	}
 	return out, nil
 }
 
@@ -107,9 +111,10 @@ func (r *Repository) UpdateQRCode(ctx context.Context, qr *domain.QRCode) error 
 		return apperror.NotFound(apperror.CodeQRCodeNotFound, "QR code not found.")
 	}
 	hydrated, err := r.GetQRCodeByID(ctx, qr.ID)
-	if err == nil {
-		*qr = *hydrated
+	if err != nil {
+		return err
 	}
+	*qr = *hydrated
 	return nil
 }
 
@@ -177,6 +182,9 @@ func (r *Repository) ListBulkJobsByWorkspace(ctx context.Context, workspaceID st
 			job.Errors = []domain.BulkRowError{}
 		}
 		out = append(out, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperror.Internal(fmt.Errorf("iterate bulk upload jobs: %w", err))
 	}
 	return out, nil
 }

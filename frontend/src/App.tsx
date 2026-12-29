@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from './api/client';
 import { AppSidebar, type WorkspaceSection } from './components/layout/AppSidebar';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
-import { AuthPanel } from './features/auth/AuthPanel';
 import { CreateLinkForm } from './features/links/CreateLinkForm';
 import { LinkInventory } from './features/links/LinkInventory';
 import { EditLinkModal } from './features/links/EditLinkModal';
@@ -13,50 +12,13 @@ import { QRCodePanel } from './features/qr/QRCodePanel';
 import { HomePanel } from './features/home/HomePanel';
 import { SettingsPanel } from './features/settings/SettingsPanel';
 import { PagesBuilder } from './features/pages/PagesBuilder';
-import { CampaignsPanel } from './features/campaigns/CampaignsPanel';
 import type { Link, WorkspaceSummary } from './types/api';
 
-const INTEGRATIONS_CATALOG = [
-  { name: 'Custom Webhooks', category: 'Events', desc: 'HMAC-SHA256 signed click and QR scan webhooks with retry backoff.' },
-  { name: 'Slack', category: 'Notifications', desc: 'Post real-time link milestones and campaign summaries to team channels.' },
-  { name: 'Zapier', category: 'Automation', desc: 'Trigger 5,000+ workflows whenever a short link or QR code is created.' },
-  { name: 'Google Analytics 4', category: 'Attribution', desc: 'Automatic UTM parameter handoff for campaign conversion tracking.' },
-  { name: 'HubSpot', category: 'CRM', desc: 'Attach branded short links to marketing emails and contact timelines.' },
-  { name: 'REST API', category: 'Developer', desc: 'Scoped SHA-256 API keys for programmatic shortening and domain automation.' },
-] as const;
-
-function GuestSignInGate({
-  title,
-  description,
-  onSignIn,
-}: {
-  title: string;
-  description: string;
-  onSignIn: () => void;
-}) {
-  return (
-    <div className="bg-[#FFFFFF] border border-[#E5E5E5] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-      <div className="space-y-1">
-        <h3 className="text-base font-semibold tracking-[-0.02em] text-[#111111]">{title}</h3>
-        <p className="text-xs text-[#858585] max-w-xl leading-relaxed">{description}</p>
-      </div>
-      <button
-        type="button"
-        onClick={onSignIn}
-        className="editorial-btn-primary h-10 px-5 text-xs font-medium shrink-0 self-start sm:self-auto"
-      >
-        Sign in to unlock
-      </button>
-    </div>
-  );
-}
-
 function DashboardShell() {
-  const { user, loading, logout } = useAuth();
+  const { user, loading } = useAuth();
   const [section, setSection] = useState<WorkspaceSection>('home');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [showAuthModal, setShowAuthModal] = useState(false);
 
   const [editingLink, setEditingLink] = useState<Link | null>(null);
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
@@ -164,14 +126,14 @@ function DashboardShell() {
                 setSearch(e.target.value);
                 if (section === 'home') setSection('links');
               }}
-              placeholder="Search links, aliases, campaigns…"
+              placeholder="Search links, aliases, URLs…"
               aria-label="Global workspace search"
               className="editorial-input h-9 px-3 text-xs w-full"
             />
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {user && activeWorkspace && (
+            {activeWorkspace && (
               <div className="hidden md:flex items-center gap-2 text-xs font-mono text-[#858585]">
                 {workspaces.length > 1 ? (
                   <select
@@ -198,24 +160,11 @@ function DashboardShell() {
             {loading ? (
               <span className="font-mono text-xs text-[#858585]">…</span>
             ) : user ? (
-              <>
-                <span className="hidden xl:inline font-mono text-xs text-[#858585]">{user.email}</span>
-                <button
-                  type="button"
-                  onClick={() => void logout()}
-                  className="editorial-btn-secondary h-9 px-3.5 text-xs font-medium"
-                >
-                  Sign out
-                </button>
-              </>
+              <span className="hidden xl:inline font-mono text-xs text-[#858585]">{user.email}</span>
             ) : (
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(true)}
-                className="editorial-btn-primary h-9 px-4 text-xs font-medium tracking-[0.01em]"
-              >
-                Sign in
-              </button>
+              <span className="font-mono text-[11px] uppercase px-2 py-0.5 border border-[#E5E5E5] text-[#858585]">
+                Internal
+              </span>
             )}
           </div>
         </header>
@@ -226,7 +175,7 @@ function DashboardShell() {
             <HomePanel
               workspace={activeWorkspace}
               links={links}
-              isAuthenticated={Boolean(user)}
+              isAuthenticated={true}
               onLinkCreated={(created) => {
                 if (user) {
                   void fetchLinks();
@@ -241,15 +190,12 @@ function DashboardShell() {
                 void fetchWorkspaces();
               }}
               onNavigate={setSection}
-              onEditLink={(link) => {
-                if (!user) setShowAuthModal(true);
-                else setEditingLink(link);
-              }}
+              onEditLink={(link) => setEditingLink(link)}
             />
           ) : section === 'links' ? (
             <div className="space-y-8">
               <CreateLinkForm
-                isAuthenticated={Boolean(user)}
+                isAuthenticated={true}
                 onCreated={(created) => {
                   if (user) {
                     void fetchLinks();
@@ -264,13 +210,6 @@ function DashboardShell() {
                   setSection('analytics');
                 }}
               />
-              {!user && (
-                <GuestSignInGate
-                  title="Sign in to manage permanent links & bulk CSV uploads"
-                  description="Anonymous links expire after 90 days. Sign in to edit destinations, organize with tags, archive links, and bulk-import up to 500 URLs."
-                  onSignIn={() => setShowAuthModal(true)}
-                />
-              )}
               <LinkInventory
                 links={links}
                 total={totalLinks}
@@ -279,11 +218,11 @@ function DashboardShell() {
                 statusFilter={statusFilter}
                 onSearchChange={setSearch}
                 onStatusFilterChange={setStatusFilter}
-                onToggleActive={user ? handleToggleActive : async () => setShowAuthModal(true)}
-                onToggleArchive={user ? handleToggleArchive : undefined}
-                onEdit={user ? setEditingLink : () => setShowAuthModal(true)}
-                onOpenBulkUpload={() => (user ? setBulkModalOpen(true) : setShowAuthModal(true))}
-                onDelete={user ? handleDelete : async () => setShowAuthModal(true)}
+                onToggleActive={handleToggleActive}
+                onToggleArchive={handleToggleArchive}
+                onEdit={setEditingLink}
+                onOpenBulkUpload={() => setBulkModalOpen(true)}
+                onDelete={handleDelete}
                 onInspectAnalytics={(link) => {
                   setSelectedAnalyticsLinkId(link.id);
                   setSection('analytics');
@@ -300,18 +239,7 @@ function DashboardShell() {
               }}
             />
           ) : section === 'pages' ? (
-            user ? (
-              <PagesBuilder workspaceId={activeWorkspace?.workspace.id ?? null} />
-            ) : (
-              <div className="space-y-6">
-                <GuestSignInGate
-                  title="Link-in-Bio Pages"
-                  description="Publish up to 2 monochrome mobile landing pages (/p/your-slug) on the Free plan with custom link, heading, text, and divider blocks."
-                  onSignIn={() => setShowAuthModal(true)}
-                />
-                <PagesBuilder workspaceId={null} />
-              </div>
-            )
+            <PagesBuilder workspaceId={activeWorkspace?.workspace.id ?? null} />
           ) : section === 'analytics' ? (
             <AnalyticsPanel
               workspaceId={activeWorkspace?.workspace.id ?? null}
@@ -319,81 +247,16 @@ function DashboardShell() {
               selectedLinkId={selectedAnalyticsLinkId}
               onSelectLink={setSelectedAnalyticsLinkId}
             />
-          ) : section === 'campaigns' ? (
-            <CampaignsPanel
-              workspaceId={activeWorkspace?.workspace.id ?? null}
-              onLinksChanged={() => {
-                void fetchLinks();
-                void fetchWorkspaces();
-              }}
-              onRequireSignIn={() => setShowAuthModal(true)}
-            />
           ) : section === 'domains' ? (
-            user ? (
-              <DomainsPanel
-                workspaceId={activeWorkspace?.workspace.id ?? null}
-                maxDomains={activeWorkspace?.entitlements.max_custom_domains ?? 1}
-              />
-            ) : (
-              <div className="space-y-6">
-                <GuestSignInGate
-                  title="Custom Branded Domains"
-                  description="Connect your own hostname (e.g. go.yourbrand.com) with automated DNS TXT & CNAME verification and sub-5ms Redis edge routing."
-                  onSignIn={() => setShowAuthModal(true)}
-                />
-                <div className="bg-[#FFFFFF] border border-[#E5E5E5] p-6 space-y-3">
-                  <div className="font-mono text-xs uppercase tracking-[0.08em] text-[#858585]">
-                    DNS Verification Records Example
-                  </div>
-                  <pre className="bg-[#FAFAFA] border border-[#E5E5E5] p-4 font-mono text-xs text-[#111111] overflow-x-auto">
-{`TXT    _relay-verify.go.yourbrand.com    relay-verify=7f9c4e1a...
-CNAME  go.yourbrand.com                  edge.relay.link`}
-                  </pre>
-                </div>
-              </div>
-            )
-          ) : section === 'integrations' ? (
-            <div className="space-y-6">
-              <div className="bg-[#FFFFFF] border border-[#E5E5E5] p-6 sm:p-8 space-y-2">
-                <h2 className="text-lg font-semibold tracking-[-0.02em] text-[#111111]">Integrations &amp; Webhooks</h2>
-                <p className="text-xs text-[#858585]">
-                  Connect relay. to your marketing, analytics, and developer stack via scoped REST APIs and signed webhooks.
-                </p>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 border-t border-l border-[#E5E5E5] bg-[#FFFFFF]">
-                {INTEGRATIONS_CATALOG.map((item) => (
-                  <div key={item.name} className="p-6 border-r border-b border-[#E5E5E5] space-y-2.5 flex flex-col justify-between">
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-semibold text-[#111111]">{item.name}</h3>
-                        <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 border border-[#E5E5E5] text-[#858585]">
-                          {item.category}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#858585] leading-relaxed">{item.desc}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => (user ? setSection('settings') : setShowAuthModal(true))}
-                      className="editorial-btn-secondary h-8 px-3 text-xs font-medium self-start mt-3"
-                    >
-                      {item.name === 'REST API' ? 'Manage API keys' : 'Configure'}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : user ? (
+            <DomainsPanel
+              workspaceId={activeWorkspace?.workspace.id ?? null}
+              maxDomains={activeWorkspace?.entitlements.max_custom_domains ?? 1}
+            />
+          ) : (
             <SettingsPanel
               user={user}
               workspace={activeWorkspace}
               onOpenBulkUpload={() => setBulkModalOpen(true)}
-            />
-          ) : (
-            <GuestSignInGate
-              title="Workspace Settings, Billing & API Keys"
-              description="Sign in to inspect your monthly usage quotas (50 links, 3 custom aliases, 2 dynamic QRs, 2 pages), manage profile settings, and mint scoped SHA-256 API keys."
-              onSignIn={() => setShowAuthModal(true)}
             />
           )}
         </main>
@@ -415,8 +278,7 @@ CNAME  go.yourbrand.com                  edge.relay.link`}
                   ['Short Link', () => setSection('links')],
                   ['QR Code', () => setSection('qr')],
                   ['Link-in-Bio Page', () => setSection('pages')],
-                  ['UTM Campaign', () => setSection('campaigns')],
-                  ['Bulk CSV Upload', () => (user ? setBulkModalOpen(true) : setShowAuthModal(true))],
+                  ['Bulk CSV Upload', () => setBulkModalOpen(true)],
                   ['Custom Domain', () => setSection('domains')],
                 ] as const
               ).map(([label, action]) => (
@@ -434,22 +296,6 @@ CNAME  go.yourbrand.com                  edge.relay.link`}
                 </button>
               ))}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sign In / Sign Up Modal */}
-      {showAuthModal && !user && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40" role="dialog" aria-modal="true" aria-label="Sign in">
-          <div className="relative w-full max-w-md">
-            <button
-              type="button"
-              onClick={() => setShowAuthModal(false)}
-              className="absolute top-4 right-4 z-10 text-xs font-mono text-[#858585] hover:text-[#111111]"
-            >
-              Close
-            </button>
-            <AuthPanel onSuccess={() => setShowAuthModal(false)} />
           </div>
         </div>
       )}

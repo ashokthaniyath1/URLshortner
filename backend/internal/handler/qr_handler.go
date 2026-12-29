@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -82,9 +83,16 @@ type bulkJSONInput struct {
 }
 
 // UploadBulkCSV handles POST /api/v1/workspaces/:wsId/links/bulk.
-// Supports either multipart/form-data (field "file") or JSON {filename, csv_content}.
+// Supports either multipart/form-data (field "file") or JSON {filename, csv_content}, capped at 2 MiB.
 func (h *QRHandler) UploadBulkCSV(c *gin.Context) {
+	const maxCSVBytes = 2 << 20
 	principal := middleware.GetPrincipal(c)
+
+	// Extend per-request write deadline beyond the global 15s API WriteTimeout so valid
+	// multi-hundred-row CSV uploads complete cleanly without disconnecting mid-batch.
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+
 	var (
 		filename string
 		reader   io.Reader
@@ -94,11 +102,15 @@ func (h *QRHandler) UploadBulkCSV(c *gin.Context) {
 	if strings.Contains(ct, "multipart/form-data") {
 		fileHeader, err := c.FormFile("file")
 		if err != nil {
+			if middleware.IsMaxBytesError(err) {
+				middleware.WriteError(c, apperror.PayloadTooLarge("Uploaded CSV payload exceeds maximum allowed size."))
+				return
+			}
 			middleware.WriteError(c, apperror.BadRequest(apperror.CodeInvalidCSV, "Multipart form must include a 'file' CSV field.", "file"))
 			return
 		}
-		if fileHeader.Size > 2<<20 {
-			middleware.WriteError(c, apperror.BadRequest(apperror.CodeInvalidCSV, "CSV file must be 2 MB or smaller.", "file"))
+		if fileHeader.Size > maxCSVBytes {
+			middleware.WriteError(c, apperror.PayloadTooLarge("CSV file must be 2 MB or smaller."))
 			return
 		}
 		f, err := fileHeader.Open()
@@ -108,11 +120,23 @@ func (h *QRHandler) UploadBulkCSV(c *gin.Context) {
 		}
 		defer func() { _ = f.Close() }()
 		filename = fileHeader.Filename
-		reader = f
+		reader = io.LimitReader(f, maxCSVBytes+1)
 	} else {
 		var body bulkJSONInput
-		if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.CSVContent) == "" {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			if middleware.IsMaxBytesError(err) {
+				middleware.WriteError(c, apperror.PayloadTooLarge("CSV payload exceeds maximum allowed size."))
+				return
+			}
 			middleware.WriteError(c, apperror.BadRequest(apperror.CodeInvalidCSV, "Provide a CSV file or non-empty 'csv_content' JSON string.", "csv_content"))
+			return
+		}
+		if strings.TrimSpace(body.CSVContent) == "" {
+			middleware.WriteError(c, apperror.BadRequest(apperror.CodeInvalidCSV, "Provide a CSV file or non-empty 'csv_content' JSON string.", "csv_content"))
+			return
+		}
+		if len(body.CSVContent) > maxCSVBytes {
+			middleware.WriteError(c, apperror.PayloadTooLarge("CSV content must be 2 MB or smaller."))
 			return
 		}
 		filename = body.Filename

@@ -8,7 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ashok/make-the-link-little/backend/internal/cache"
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
+	"github.com/ashok/make-the-link-little/backend/internal/observability"
+	"github.com/ashok/make-the-link-little/backend/internal/repository/memory"
+	"github.com/ashok/make-the-link-little/backend/internal/service"
+	"github.com/ashok/make-the-link-little/backend/internal/validator"
 )
 
 func TestAuthLifecycleAndRefreshReuseDetection(t *testing.T) {
@@ -221,5 +226,116 @@ func TestAnonymousLinkBotCheckAndSevenDayExpiryCap(t *testing.T) {
 	srv.ServeHTTP(redir, httptest.NewRequest(http.MethodGet, "/anon7d", nil))
 	if redir.Code != http.StatusFound || redir.Header().Get("Location") != "https://example.com/anon-ok" {
 		t.Fatalf("expected 302 redirect for anonymous link, got %d loc=%q", redir.Code, redir.Header().Get("Location"))
+	}
+}
+
+func TestAuthOriginGuardAndNoStoreHeaders(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+
+	regRec := doJSON(t, srv, http.MethodPost, "/api/v1/auth/register", map[string]string{
+		"email":    "csrf@example.com",
+		"password": "StrongPass!2026",
+	})
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register failed: %d %s", regRec.Code, regRec.Body.String())
+	}
+	if regRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on auth response, got %q", regRec.Header().Get("Cache-Control"))
+	}
+	cookies := regRec.Result().Cookies()
+
+	// Cross-origin POST /refresh must be rejected with 403
+	evilRefresh := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	evilRefresh.Header.Set("Origin", "https://evil.attacker.test")
+	for _, ck := range cookies {
+		evilRefresh.AddCookie(ck)
+	}
+	evilRec := httptest.NewRecorder()
+	srv.ServeHTTP(evilRec, evilRefresh)
+	if evilRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin refresh, got %d: %s", evilRec.Code, evilRec.Body.String())
+	}
+
+	// Cross-site Sec-Fetch-Site without Origin must also be rejected with 403
+	secFetchReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	secFetchReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	for _, ck := range cookies {
+		secFetchReq.AddCookie(ck)
+	}
+	secFetchRec := httptest.NewRecorder()
+	srv.ServeHTTP(secFetchRec, secFetchReq)
+	if secFetchRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site logout, got %d: %s", secFetchRec.Code, secFetchRec.Body.String())
+	}
+
+	// Allowed origin still refreshes cleanly
+	okRec := doJSONAuth(t, srv, http.MethodPost, "/api/v1/auth/refresh", nil, "", cookies)
+	if okRec.Code != http.StatusOK || okRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 200 + no-store on allowed origin refresh, got %d cc=%q", okRec.Code, okRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestMetricsEndpointAuthAndFailClosed(t *testing.T) {
+	metrics := observability.NewMetrics()
+	repo := memory.New("http://localhost:8080")
+	val := validator.New([]string{"ltl.sh"}, nil)
+	svc := service.NewLinkService(repo, repo, cache.NoopCache{}, val, metrics)
+	h := New(svc, nil, repo, cache.NoopCache{}, metrics, false)
+
+	const secret = "metrics-scrape-token-must-be-32-chars!!"
+
+	// 1. With METRICS_BEARER_TOKEN configured: requires exact Bearer token
+	authedRouter, err := NewRouter(h, RouterConfig{
+		CORSAllowedOrigins: []string{"http://localhost:5173"},
+		TrustedProxies:     []string{"127.0.0.1"},
+		RateLimitWriteRPM:  60,
+		RateLimitReadRPM:   600,
+		Metrics:            metrics,
+		MetricsToken:       secret,
+		MetricsFailClosed:  true,
+		ReleaseMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	noAuth := httptest.NewRecorder()
+	authedRouter.ServeHTTP(noAuth, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if noAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without metrics token, got %d", noAuth.Code)
+	}
+
+	badAuth := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	badReq.Header.Set("Authorization", "Bearer wrong-token")
+	authedRouter.ServeHTTP(badAuth, badReq)
+	if badAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong metrics token, got %d", badAuth.Code)
+	}
+
+	okAuth := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	okReq.Header.Set("Authorization", "Bearer "+secret)
+	authedRouter.ServeHTTP(okAuth, okReq)
+	if okAuth.Code != http.StatusOK || !strings.Contains(okAuth.Body.String(), "ltl_http_requests_total") {
+		t.Fatalf("expected 200 with valid metrics token, got %d %s", okAuth.Code, okAuth.Body.String())
+	}
+
+	// 2. Fail-closed on redirect router when staging/production omits METRICS_BEARER_TOKEN
+	closedRedirect, err := NewRedirectRouter(h, RedirectRouterConfig{
+		TrustedProxies:    []string{"127.0.0.1"},
+		RateLimitReadRPM:  600,
+		Metrics:           metrics,
+		MetricsToken:      "",
+		MetricsFailClosed: true,
+		ReleaseMode:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewRedirectRouter: %v", err)
+	}
+	closedRec := httptest.NewRecorder()
+	closedRedirect.ServeHTTP(closedRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if closedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 fail-closed when metrics token omitted in prod, got %d", closedRec.Code)
 	}
 }

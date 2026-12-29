@@ -46,11 +46,24 @@ func main() {
 	var (
 		linkRepo      repository.LinkRepository
 		analyticsRepo repository.AnalyticsRepository
+		tenancyRepo   repository.TenancyRepository
 		pgPool        *pgxpool.Pool
 	)
 
 	if cfg.StorageDriver == "postgres" {
-		pgPool, err = pgxpool.New(ctx, cfg.DatabaseURL)
+		redirectStmtTimeout := cfg.DBStatementTimeout
+		if redirectStmtTimeout > 2*time.Second {
+			redirectStmtTimeout = 2 * time.Second
+		}
+		pgPool, err = pgrepo.NewPool(ctx, cfg.DatabaseURL, pgrepo.PoolOptions{
+			MaxConns:          cfg.DBMaxConns,
+			MinConns:          cfg.DBMinConns,
+			MaxConnLifetime:   cfg.DBMaxConnLifetime,
+			MaxConnIdleTime:   cfg.DBMaxConnIdleTime,
+			HealthCheckPeriod: cfg.DBHealthCheckPeriod,
+			StatementTimeout:  redirectStmtTimeout,
+			ConnectTimeout:    cfg.DBConnectTimeout,
+		})
 		if err != nil {
 			logger.Error("failed to initialize postgres pool", "error", err)
 			os.Exit(1)
@@ -68,11 +81,23 @@ func main() {
 		repo := pgrepo.New(pgPool, cfg.BaseShortURL)
 		linkRepo = repo
 		analyticsRepo = repo
+		tenancyRepo = repo
+		metrics.SetDBPoolStatsProvider(func() observability.DBPoolStats {
+			st := pgPool.Stat()
+			return observability.DBPoolStats{
+				AcquiredConns:     st.AcquiredConns(),
+				IdleConns:         st.IdleConns(),
+				TotalConns:        st.TotalConns(),
+				MaxConns:          st.MaxConns(),
+				EmptyAcquireCount: st.EmptyAcquireCount(),
+			}
+		})
 	} else {
 		logger.Warn("redirect service running with in-memory storage driver (dev only)")
 		repo := memory.New(cfg.BaseShortURL)
 		linkRepo = repo
 		analyticsRepo = repo
+		tenancyRepo = repo
 	}
 
 	var (
@@ -106,15 +131,22 @@ func main() {
 	tracker.Start()
 
 	val := validator.New(cfg.ShortDomains, cfg.AbuseBlockedHosts)
-	svc := service.NewLinkService(linkRepo, analyticsRepo, linkCache, val, metrics)
+	svc := service.NewLinkService(linkRepo, analyticsRepo, linkCache, val, metrics).
+		WithTenancy(tenancyRepo).
+		WithDefaultHosts(cfg.DefaultRedirectHosts())
 	h := handler.New(svc, tracker, linkRepo, linkCache, metrics, redisEnabled)
 
 	engine, err := handler.NewRedirectRouter(h, handler.RedirectRouterConfig{
-		TrustedProxies:   cfg.TrustedProxies,
-		RateLimitReadRPM: cfg.RateLimitReadRPM,
-		Logger:           logger,
-		Metrics:          metrics,
-		ReleaseMode:      cfg.AppEnv == "production" || cfg.AppEnv == "staging",
+		TrustedProxies:    cfg.TrustedProxies,
+		RateLimitReadRPM:  cfg.RateLimitReadRPM,
+		RedisClient:       redisClient,
+		RedisOpTimeout:    cfg.RedisOpTimeout,
+		Logger:            logger,
+		Metrics:           metrics,
+		IPHashSalt:        cfg.IPHashSalt,
+		MetricsToken:      cfg.MetricsToken,
+		MetricsFailClosed: cfg.IsProdLike(),
+		ReleaseMode:       cfg.IsProdLike(),
 	})
 	if err != nil {
 		logger.Error("failed to initialize redirect router", "error", err)
@@ -160,10 +192,10 @@ func main() {
 		logger.Error("http shutdown error", "error", err)
 	}
 
-	analyticsShutdownCtx, analyticsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	analyticsShutdownCtx, analyticsCancel := context.WithTimeout(context.Background(), cfg.AnalyticsShutdownTimeout)
 	defer analyticsCancel()
 	if err := tracker.Shutdown(analyticsShutdownCtx); err != nil {
-		logger.Error("analytics drain timeout", "error", err)
+		logger.Error("analytics drain incomplete", "error", err)
 	}
 	logger.Info("redirect service shutdown complete")
 }

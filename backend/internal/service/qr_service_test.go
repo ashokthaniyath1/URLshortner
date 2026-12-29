@@ -3,7 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ashok/make-the-link-little/backend/internal/apperror"
@@ -107,5 +110,67 @@ func TestQRService_ProcessBulkCSV_PartialErrors(t *testing.T) {
 	listed, err := linkSvc.ListLinks(ctx, domain.LinkListFilter{OwnerID: &userID, Limit: 10})
 	if err != nil || listed.Total != 2 {
 		t.Fatalf("expected 2 created links, got total=%d err=%v", listed.Total, err)
+	}
+}
+
+func TestQRService_ConcurrentQuotaEnforcement(t *testing.T) {
+	qrSvc, _, _, userID, wsID := setupQRTest(t)
+	ctx := context.Background()
+
+	const workers = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okCount atomic.Int64
+	var quotaCount atomic.Int64
+
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, err := qrSvc.CreateQRCode(ctx, userID, wsID, domain.CreateQRCodeInput{
+				DestinationURL: fmt.Sprintf("https://example.com/qr-%d", idx),
+			}, "127.0.0.1")
+			if err == nil {
+				okCount.Add(1)
+				return
+			}
+			if appErr := apperror.As(err); appErr != nil && appErr.Code == apperror.CodeQuotaExceeded {
+				quotaCount.Add(1)
+				return
+			}
+			t.Errorf("unexpected QR create error: %v", err)
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	if got := okCount.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 QR codes created under free quota, got %d", got)
+	}
+	if got := quotaCount.Load(); got != workers-2 {
+		t.Fatalf("expected %d QUOTA_EXCEEDED responses, got %d", workers-2, got)
+	}
+}
+
+func TestQRService_ProcessBulkCSV_PersistsAuditJobOnContextCancel(t *testing.T) {
+	qrSvc, _, _, userID, wsID := setupQRTest(t)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	csvData := "destination_url,title\nhttps://example.com/a,A\nhttps://example.com/b,B\n"
+	job, err := qrSvc.ProcessBulkCSV(canceledCtx, userID, wsID, "interrupted.csv", strings.NewReader(csvData), "127.0.0.1")
+	if err != nil {
+		t.Fatalf("expected interrupted bulk job record instead of hard error, got %v", err)
+	}
+	if job.Status != "failed" || job.FailedRows != 1 {
+		t.Fatalf("expected failed interrupted job, got %+v", job)
+	}
+
+	jobs, err := qrSvc.ListBulkJobs(context.Background(), userID, wsID)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID {
+		t.Fatalf("expected persisted bulk audit job in repository, got jobs=%+v err=%v", jobs, err)
 	}
 }

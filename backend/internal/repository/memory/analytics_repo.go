@@ -49,7 +49,7 @@ func (r *Repository) GetWorkspaceAnalytics(
 	countryCounts := make(map[string]int64)
 	deviceCounts := make(map[string]int64)
 
-	var recent []domain.RecentClickEvent
+	recent := make([]domain.RecentClickEvent, 0, 15)
 
 	for id, l := range r.byID {
 		if linkID != "" && id != linkID {
@@ -58,7 +58,7 @@ func (r *Repository) GetWorkspaceAnalytics(
 		if ownerID != "" && (l.OwnerID == nil || *l.OwnerID != ownerID) {
 			continue
 		}
-		if workspaceID != "" && l.WorkspaceID != nil && *l.WorkspaceID != workspaceID {
+		if workspaceID != "" && (l.WorkspaceID == nil || *l.WorkspaceID != workspaceID) {
 			continue
 		}
 

@@ -76,6 +76,10 @@ Primary link registry powering both management APIs and cold-cache redirect look
 - `is_active BOOLEAN NOT NULL DEFAULT TRUE`: Setting to `false` pauses redirects (returns `410 Gone`) and immediately invalidates Redis.
 - `expires_at TIMESTAMPTZ NULL`: Optional expiration timestamp; expired links return `410 Gone`.
 - `click_count BIGINT NOT NULL DEFAULT 0`: Fast denormalized counter atomically incremented in batch by the analytics worker.
+- `qr_scan_count BIGINT NOT NULL DEFAULT 0`: Fast denormalized QR scan counter atomically incremented in batch so QR code listings never scan raw `click_events`.
+
+### `link_daily_stats`
+Pre-aggregated daily rollup table (`PRIMARY KEY (link_id, stat_date, channel)`) updated atomically alongside `click_events` inside `RecordClicksBatch`, enabling fast time-series, channel totals, and previous-period delta calculations without scanning raw click telemetry.
 
 ### `click_events`
 Append-only telemetry table populated exclusively by the asynchronous analytics batch worker.
@@ -91,8 +95,15 @@ Append-only telemetry table populated exclusively by the asynchronous analytics 
 | `links` | `UNIQUE (short_code)` | Hot-path cold-cache redirect resolution & slug collision enforcement |
 | `links` | `idx_links_created_at (created_at DESC)` | Default paginated inventory listing |
 | `links` | `idx_links_owner_created_at (owner_id, created_at DESC)` | Multi-tenant user dashboard listings (Milestone 2+) |
+| `links` | `idx_links_owner_archived_created (owner_id, is_archived, created_at DESC, id DESC)` | Keyset-paginated & filtered user dashboard listings at 10M+ links |
+| `links` | `idx_links_workspace_owner_created (workspace_id, owner_id, is_archived, created_at DESC, id DESC)` | Workspace-scoped filtered link listings |
+| `links` | `idx_links_domain_id (domain_id) WHERE domain_id IS NOT NULL` | Partial index for custom-domain filtered listings |
+| `links` | `idx_links_expires_at (expires_at) WHERE expires_at IS NOT NULL` | Partial index for expired-link maintenance |
 | `click_events` | `idx_click_events_link_clicked (link_id, clicked_at DESC)` | Fast 14d/30d per-link analytics time-series & breakdowns |
-| `sessions` | `UNIQUE (refresh_token_hash)` | Refresh token rotation lookup |
+| `click_events` | `idx_click_events_link_channel_clicked (link_id, channel, clicked_at DESC)` | Channel-filtered (`link_click` / `qr_scan`) analytics breakdowns |
+| `click_events` | `idx_click_events_clicked_at (clicked_at DESC)` | Fast live recent-events lookup (`ORDER BY clicked_at DESC LIMIT 15`) |
+| `link_daily_stats` | `PRIMARY KEY (link_id, stat_date, channel)` & `idx_link_daily_stats_date_link (stat_date DESC, link_id)` | Pre-aggregated daily & channel rollup queries |
+| `sessions` | `UNIQUE (refresh_token_hash)` & `idx_sessions_active_expires (expires_at) WHERE revoked_at IS NULL` | Refresh token rotation lookup & expired session cleanup |
 | `api_keys` | `UNIQUE (key_hash)` | Constant-time API key lookup by SHA-256 hash |
 
 ## 4. Redis Keyspace Design (Cache-Only)

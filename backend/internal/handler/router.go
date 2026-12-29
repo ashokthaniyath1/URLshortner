@@ -2,8 +2,10 @@ package handler
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
 	"github.com/ashok/make-the-link-little/backend/internal/middleware"
@@ -17,13 +19,19 @@ type RouterConfig struct {
 	RateLimitWriteRPM     int
 	RateLimitAnonWriteRPM int
 	RateLimitReadRPM      int
+	RedisClient           *goredis.Client
+	RedisOpTimeout        time.Duration
 	Authenticator         middleware.BearerAuthenticator
+	InternalPrincipal     *domain.AuthPrincipal
 	AuthHandler           *AuthHandler
 	TenancyHandler        *TenancyHandler
 	QRHandler             *QRHandler
 	PagesCampaignsHandler *PagesCampaignsHandler
 	Logger                *slog.Logger
 	Metrics               *observability.Metrics
+	IPHashSalt            string
+	MetricsToken          string
+	MetricsFailClosed     bool
 	ReleaseMode           bool
 }
 
@@ -33,6 +41,7 @@ func NewRouter(h *Handler, cfg RouterConfig) (*gin.Engine, error) {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	engine := gin.New()
+	engine.MaxMultipartMemory = 2 << 20
 	if err := engine.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		return nil, err
 	}
@@ -42,35 +51,46 @@ func NewRouter(h *Handler, cfg RouterConfig) (*gin.Engine, error) {
 		middleware.Recovery(cfg.Logger),
 		middleware.SecurityHeaders(),
 		middleware.CORS(cfg.CORSAllowedOrigins),
-		middleware.StructuredLogger(cfg.Logger, cfg.Metrics),
+		middleware.StructuredLoggerWithSalt(cfg.Logger, cfg.Metrics, cfg.IPHashSalt),
 	)
 
 	// Operational endpoints
 	engine.GET("/health/live", h.HealthLive)
 	engine.GET("/health/ready", h.HealthReady)
-	engine.GET("/metrics", h.Metrics)
+	engine.GET("/metrics", middleware.MetricsAuth(cfg.MetricsToken, cfg.MetricsFailClosed), h.Metrics)
 
-	writeLimiter := middleware.NewIPRateLimiter(cfg.RateLimitWriteRPM)
-	anonWriteLimiter := middleware.NewIPRateLimiter(cfg.RateLimitAnonWriteRPM)
-	readLimiter := middleware.NewIPRateLimiter(cfg.RateLimitReadRPM).Middleware()
+	writeLimiter := middleware.NewIPRateLimiter(cfg.RateLimitWriteRPM).
+		WithRedis(cfg.RedisClient, "write", cfg.RedisOpTimeout, cfg.Logger)
+	anonWriteLimiter := middleware.NewIPRateLimiter(cfg.RateLimitAnonWriteRPM).
+		WithRedis(cfg.RedisClient, "anon_write", cfg.RedisOpTimeout, cfg.Logger)
+	readLimiter := middleware.NewIPRateLimiter(cfg.RateLimitReadRPM).
+		WithRedis(cfg.RedisClient, "read", cfg.RedisOpTimeout, cfg.Logger).
+		Middleware()
 	conditionalWriteLimiter := middleware.ConditionalWriteRateLimit(anonWriteLimiter, writeLimiter)
 
 	v1 := engine.Group("/api/v1")
+	v1.Use(middleware.MaxBodyBytesWithOverrides(1<<20, map[string]int64{
+		"/links/bulk": 3 << 20,
+	}))
 	if cfg.Authenticator != nil {
 		v1.Use(middleware.OptionalAuth(cfg.Authenticator))
 	}
+	if cfg.InternalPrincipal != nil {
+		v1.Use(middleware.InternalAuthFallback(cfg.InternalPrincipal))
+	}
 	{
 		if cfg.AuthHandler != nil {
-			authGroup := v1.Group("/auth")
+			originGuard := middleware.OriginGuard(cfg.CORSAllowedOrigins)
+			authGroup := v1.Group("/auth", middleware.NoStoreHeaders())
 			{
 				authGroup.POST("/register", writeLimiter.Middleware(), cfg.AuthHandler.Register)
 				authGroup.POST("/login", writeLimiter.Middleware(), cfg.AuthHandler.Login)
-				authGroup.POST("/refresh", writeLimiter.Middleware(), cfg.AuthHandler.Refresh)
-				authGroup.POST("/logout", writeLimiter.Middleware(), cfg.AuthHandler.Logout)
+				authGroup.POST("/refresh", writeLimiter.Middleware(), originGuard, cfg.AuthHandler.Refresh)
+				authGroup.POST("/logout", writeLimiter.Middleware(), originGuard, cfg.AuthHandler.Logout)
 				authGroup.GET("/me", readLimiter, middleware.RequireAuth(""), cfg.AuthHandler.Me)
 			}
 
-			keyGroup := v1.Group("/api-keys", middleware.RequireJWT())
+			keyGroup := v1.Group("/api-keys", middleware.NoStoreHeaders(), middleware.RequireJWT())
 			{
 				keyGroup.POST("", writeLimiter.Middleware(), cfg.AuthHandler.CreateAPIKey)
 				keyGroup.GET("", readLimiter, cfg.AuthHandler.ListAPIKeys)
@@ -148,11 +168,16 @@ func NewRouter(h *Handler, cfg RouterConfig) (*gin.Engine, error) {
 
 // RedirectRouterConfig configures the standalone high-performance cmd/redirect HTTP engine.
 type RedirectRouterConfig struct {
-	TrustedProxies   []string
-	RateLimitReadRPM int
-	Logger           *slog.Logger
-	Metrics          *observability.Metrics
-	ReleaseMode      bool
+	TrustedProxies    []string
+	RateLimitReadRPM  int
+	RedisClient       *goredis.Client
+	RedisOpTimeout    time.Duration
+	Logger            *slog.Logger
+	Metrics           *observability.Metrics
+	IPHashSalt        string
+	MetricsToken      string
+	MetricsFailClosed bool
+	ReleaseMode       bool
 }
 
 // NewRedirectRouter builds a minimal, low-overhead Gin engine dedicated solely to redirects and probes.
@@ -161,6 +186,7 @@ func NewRedirectRouter(h *Handler, cfg RedirectRouterConfig) (*gin.Engine, error
 		gin.SetMode(gin.ReleaseMode)
 	}
 	engine := gin.New()
+	engine.MaxMultipartMemory = 2 << 20
 	if err := engine.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		return nil, err
 	}
@@ -169,14 +195,16 @@ func NewRedirectRouter(h *Handler, cfg RedirectRouterConfig) (*gin.Engine, error
 		middleware.RequestID(),
 		middleware.Recovery(cfg.Logger),
 		middleware.SecurityHeaders(),
-		middleware.StructuredLogger(cfg.Logger, cfg.Metrics),
+		middleware.StructuredLoggerWithSalt(cfg.Logger, cfg.Metrics, cfg.IPHashSalt),
 	)
 
 	engine.GET("/health/live", h.HealthLive)
 	engine.GET("/health/ready", h.HealthReady)
-	engine.GET("/metrics", h.Metrics)
+	engine.GET("/metrics", middleware.MetricsAuth(cfg.MetricsToken, cfg.MetricsFailClosed), h.Metrics)
 
-	readLimiter := middleware.NewIPRateLimiter(cfg.RateLimitReadRPM).Middleware()
+	readLimiter := middleware.NewIPRateLimiter(cfg.RateLimitReadRPM).
+		WithRedis(cfg.RedisClient, "redirect_read", cfg.RedisOpTimeout, cfg.Logger).
+		Middleware()
 	engine.GET("/r/:code", readLimiter, h.Redirect)
 	engine.GET("/:code", readLimiter, h.Redirect)
 

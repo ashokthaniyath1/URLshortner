@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"regexp"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/ashok/make-the-link-little/backend/internal/domain"
 	"github.com/ashok/make-the-link-little/backend/internal/repository"
 	"github.com/ashok/make-the-link-little/backend/internal/shortcode"
+	"github.com/ashok/make-the-link-little/backend/internal/validator"
 )
 
 var (
@@ -40,10 +42,12 @@ func (stdDNSResolver) LookupCNAME(ctx context.Context, host string) (string, err
 
 // TenancyService manages Organizations, Workspaces (Groups), Plan Quotas, Custom Domains, and Tags.
 type TenancyService struct {
-	repo       repository.TenancyRepository
-	dns        DNSResolver
-	edgeTarget string
-	now        func() time.Time
+	repo           repository.TenancyRepository
+	dns            DNSResolver
+	validator      *validator.Validator
+	edgeTarget     string
+	onDomainChange func(hostname string)
+	now            func() time.Time
 }
 
 // NewTenancyService constructs a TenancyService.
@@ -54,9 +58,18 @@ func NewTenancyService(repo repository.TenancyRepository, edgeTarget string) *Te
 	return &TenancyService{
 		repo:       repo,
 		dns:        stdDNSResolver{},
+		validator:  validator.New(nil, nil),
 		edgeTarget: strings.ToLower(strings.TrimSpace(edgeTarget)),
 		now:        time.Now,
 	}
+}
+
+// WithValidator configures the URL/SSRF/short-domain validator used when registering custom domains.
+func (s *TenancyService) WithValidator(v *validator.Validator) *TenancyService {
+	if v != nil {
+		s.validator = v
+	}
+	return s
 }
 
 // WithDNSResolver overrides the DNS resolver (for deterministic unit tests).
@@ -64,6 +77,13 @@ func (s *TenancyService) WithDNSResolver(r DNSResolver) *TenancyService {
 	if r != nil {
 		s.dns = r
 	}
+	return s
+}
+
+// WithDomainInvalidator registers a callback invoked whenever a custom domain's verification
+// status changes or the domain is deleted, so redirect host caches stay coherent immediately.
+func (s *TenancyService) WithDomainInvalidator(fn func(hostname string)) *TenancyService {
+	s.onDomainChange = fn
 	return s
 }
 
@@ -111,6 +131,56 @@ func (s *TenancyService) EnsurePersonalWorkspace(ctx context.Context, userID, em
 	}
 	ent := domain.DefaultFreeEntitlements()
 	if err := s.repo.CreateOrganizationWithWorkspace(ctx, org, ws, userID, ent); err != nil {
+		return nil, err
+	}
+
+	return &domain.WorkspaceSummary{
+		Workspace:    *ws,
+		Organization: *org,
+		Role:         domain.WorkspaceRoleAdmin,
+		Entitlements: ent,
+		Usage: domain.UsageCounter{
+			OrgID:    org.ID,
+			PeriodYM: periodYM,
+		},
+	}, nil
+}
+
+// EnsureInternalWorkspace idempotently provisions the shared internal organization and workspace
+// with enterprise operational entitlements when INTERNAL_AUTH_ENABLED=true.
+func (s *TenancyService) EnsureInternalWorkspace(ctx context.Context, userID string) (*domain.WorkspaceSummary, error) {
+	periodYM := s.now().UTC().Format("2006-01")
+	existing, err := s.repo.ListWorkspacesByUser(ctx, userID, periodYM)
+	if err != nil {
+		return nil, err
+	}
+	if len(existing) > 0 {
+		return &existing[0], nil
+	}
+
+	now := s.now().UTC()
+	org := &domain.Organization{
+		ID:        uuid.NewString(),
+		Slug:      "org_internal",
+		Name:      "Internal",
+		PlanTier:  domain.PlanEnterprise,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	ws := &domain.Workspace{
+		ID:        uuid.NewString(),
+		OrgID:     org.ID,
+		Slug:      "ws_internal",
+		Name:      "Internal Workspace",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	ent := domain.DefaultInternalEntitlements()
+	if err := s.repo.CreateOrganizationWithWorkspace(ctx, org, ws, userID, ent); err != nil {
+		// Handle concurrent multi-replica startup racing on deterministic internal slugs.
+		if retryExisting, retryErr := s.repo.ListWorkspacesByUser(ctx, userID, periodYM); retryErr == nil && len(retryExisting) > 0 {
+			return &retryExisting[0], nil
+		}
 		return nil, err
 	}
 
@@ -186,15 +256,44 @@ func (s *TenancyService) AddCustomDomain(ctx context.Context, userID, workspaceI
 	host = strings.TrimPrefix(host, "https://")
 	host = strings.TrimPrefix(host, "http://")
 	host = strings.TrimSuffix(host, "/")
-	if !hostnamePattern.MatchString(host) || len(host) > 253 || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	if !hostnamePattern.MatchString(host) || len(host) > 253 || s.validator.IsBlockedHost(host) {
 		return nil, apperror.BadRequest(apperror.CodeInvalidDomain, "Please provide a valid public domain or subdomain (e.g. go.brand.com).", "hostname")
+	}
+	if s.validator.IsShortDomain(host) || strings.EqualFold(host, s.edgeTarget) {
+		return nil, apperror.BadRequest(apperror.CodeInvalidDomain, "Platform short domains cannot be registered as custom domains.", "hostname")
+	}
+
+	rootRedirect := strings.TrimSpace(input.RootRedirectURL)
+	if rootRedirect != "" {
+		validatedRoot, vErr := s.validator.ValidateDestinationURL(rootRedirect, domain.UTMParams{})
+		if vErr != nil {
+			appErr := apperror.As(vErr)
+			return nil, apperror.BadRequest(appErr.Code, appErr.Message, "root_redirect_url")
+		}
+		rootRedirect = validatedRoot
+	}
+	notFoundRedirect := strings.TrimSpace(input.NotFoundRedirectURL)
+	if notFoundRedirect != "" {
+		validatedNF, vErr := s.validator.ValidateDestinationURL(notFoundRedirect, domain.UTMParams{})
+		if vErr != nil {
+			appErr := apperror.As(vErr)
+			return nil, apperror.BadRequest(appErr.Code, appErr.Message, "not_found_redirect_url")
+		}
+		notFoundRedirect = validatedNF
+	}
+
+	if err := ws.Entitlements.CheckQuota(ws.Usage, 0, 0, 0); err != nil {
+		return nil, err
+	}
+	if ws.Entitlements.MaxCustomDomains < 0 {
+		return nil, apperror.Internal(fmt.Errorf("corrupted negative max_custom_domains: %d", ws.Entitlements.MaxCustomDomains))
 	}
 
 	existingDomains, err := s.repo.ListCustomDomainsByWorkspace(ctx, workspaceID)
 	if err != nil {
 		return nil, err
 	}
-	if ws.Entitlements.MaxCustomDomains >= 0 && len(existingDomains) >= ws.Entitlements.MaxCustomDomains {
+	if len(existingDomains) >= ws.Entitlements.MaxCustomDomains {
 		return nil, apperror.PaymentRequired(apperror.CodeQuotaExceeded, "Custom domain limit reached for your current plan.")
 	}
 
@@ -212,8 +311,8 @@ func (s *TenancyService) AddCustomDomain(ctx context.Context, userID, workspaceI
 		VerificationToken:   verifyToken,
 		DNSStatus:           domain.DomainStatusPending,
 		TLSStatus:           domain.TLSStatusPending,
-		RootRedirectURL:     strings.TrimSpace(input.RootRedirectURL),
-		NotFoundRedirectURL: strings.TrimSpace(input.NotFoundRedirectURL),
+		RootRedirectURL:     rootRedirect,
+		NotFoundRedirectURL: notFoundRedirect,
 		CreatedAt:           s.now().UTC(),
 	}
 	if err := s.repo.CreateCustomDomain(ctx, d); err != nil {
@@ -273,6 +372,9 @@ func (s *TenancyService) VerifyCustomDomain(ctx context.Context, userID, workspa
 		if uErr != nil {
 			return nil, uErr
 		}
+		if s.onDomainChange != nil {
+			s.onDomainChange(updated.Hostname)
+		}
 		updated.RequiredRecords = s.requiredDNSRecords(updated)
 		return updated, nil
 	}
@@ -290,6 +392,9 @@ func (s *TenancyService) VerifyCustomDomain(ctx context.Context, userID, workspa
 	if err != nil {
 		return nil, err
 	}
+	if s.onDomainChange != nil {
+		s.onDomainChange(updated.Hostname)
+	}
 	updated.RequiredRecords = s.requiredDNSRecords(updated)
 	return updated, nil
 }
@@ -303,7 +408,19 @@ func (s *TenancyService) DeleteCustomDomain(ctx context.Context, userID, workspa
 	if ws.Role == domain.WorkspaceRoleViewer {
 		return apperror.Forbidden(apperror.CodeForbidden, "Viewers cannot delete custom domains.")
 	}
-	return s.repo.DeleteCustomDomain(ctx, workspaceID, domainID)
+	var hostname string
+	if s.onDomainChange != nil {
+		if existing, getErr := s.repo.GetCustomDomainByID(ctx, domainID); getErr == nil && existing.WorkspaceID == workspaceID {
+			hostname = existing.Hostname
+		}
+	}
+	if err := s.repo.DeleteCustomDomain(ctx, workspaceID, domainID); err != nil {
+		return err
+	}
+	if s.onDomainChange != nil && hostname != "" {
+		s.onDomainChange(hostname)
+	}
+	return nil
 }
 
 // CreateTag creates a new tag inside workspaceID.
